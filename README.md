@@ -14,7 +14,9 @@ Uses MediaWiki's native **`action=parse`** renderer once so MediaWiki expands ev
 | `crawl_parse_html.py` | **Stage 1 (Crawl + Option 1)** | Fast `action=query` pass for page list/redirects (`aliases`) + polite concurrent `action=parse` HTML crawl with `revid` caching, active-HTML sanitization, and Option 1 GCS manifests (`metadata.jsonl` + `metadata_incremental.jsonl`). |
 | `html_to_bq_chunks.py` | **Stage 2 (Option 2)** | Zero-dependency stdlib HTML → Markdown section chunker emitting 18-column BigQuery JSONL (`chunks_bq.jsonl`) with `#section` anchor URIs. |
 | `run_parse_pipeline.py` | **Orchestrator** | Runs Stages 1–2 + drop-guard + `5_vertex_import_jsonl.py` for `html_native` and/or `html_chunked`. |
+| `6_evaluate_datastores.py` | **Benchmark** | Two-stage RAG evaluator (`SearchService.search` + `ConversationalSearchService.answer_query`) computing `Hit@1`, `Recall@5`, `MRR@10`, `Citation Accuracy`, `Key-Fact Match`, `Negative Refusal`, latency, optional blinded `--judge`, and side-by-side CSV/Markdown reports. |
 | `tests/test_parse_pipeline.py` | **Tests** | Offline unit tests for HTML sanitization, incremental caching, table/breadcrumb chunking, and Vertex `CONTENT_REQUIRED` Layout Parser protobuf config. |
+| `tests/test_evaluation.py` | **Tests** | Offline unit tests for page-level deduplication, key-fact/refusal scoring, citation extraction, disagreement detection, and report exports. |
 
 ### Quick Start (`action=parse` Pipeline — Windows PowerShell Safe)
 ```powershell
@@ -32,6 +34,9 @@ python run_parse_pipeline.py --bypass-proxy --workers 4 --run-vertex-import --ma
 
 # 4. Daily incremental refresh (only re-parses pages with new revid and only sends changed pages to Layout Parser):
 python run_parse_pipeline.py --bypass-proxy --workers 4 --run-vertex-import --use-incremental-manifest --materialize-export-table
+
+# 5. Benchmark all 4 live datastores against a Golden Dataset TSV (add --judge for blinded Gemini Completeness/Groundedness):
+python 6_evaluate_datastores.py --dataset .\golden_dataset.tsv --targets gemini-enterprise-wiki-html-native gemini-enterprise-wiki-html-chunked gemini-enterprise-wiki-chunked gemini-enterprise-wiki-raw
 ```
 
 ---
