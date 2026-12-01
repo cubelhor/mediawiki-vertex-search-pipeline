@@ -16,7 +16,7 @@ MediaWiki expands all templates (`GlossaryEntry`, `Infobox Equipment`, `DMS`, `E
 | `wiki_utils.py` | **Shared Core** | MediaWiki HTTP/TLS/PKI/SSO/BotPassword client, namespace discovery, 3-project GCP defaults, RFC-1034 IDs & path-containment guards. |
 | `1_crawl_html.py` | **Stage 1 (Crawl + Option 1)** | Fast `action=query` metadata & redirect alias discovery + polite concurrent `action=parse` HTML crawl with `revid` cache, active-HTML sanitization, and Option 1 GCS manifests. |
 | `2_chunk_html.py` | **Stage 2 (Option 2)** | Zero-dependency stdlib HTML → Markdown section chunker emitting 18-column BigQuery JSONL (`chunks_bq.jsonl`) with `#section` anchor URIs. |
-| `3_deploy_gcp.py` | **Stage 3 (Cloud Deploy)** | Parallel GCS upload (`ing-dev`), BigQuery native table + Authorized View (`data-dom`), Vertex AI Search datastore creation, automatic `categories` schema configuration (`retrievable`, `dynamicFacetable`, `indexable`, `searchable`), and import (`everyday-dev`). |
+| `3_deploy_gcp.py` | **Stage 3 (Cloud Deploy)** | Parallel GCS upload (`ing-dev`), BigQuery native table + Authorized View (`data-dom`), Vertex AI Search datastore creation, automatic `categories` schema configuration (`keyPropertyMapping='category'` + `retrievable=true`), and import (`everyday-dev`). |
 | `4_evaluate.py` | **Stage 4 (Benchmark)** | Two-stage RAG evaluator (`SearchService.search` + `ConversationalSearchService.answer_query`) strictly scoped to the 4 AOW datastores/apps (`GE-html-raw-AOW`, `GE-html-processed-AOW`, `GE-processed-AOW`, `GE-raw-AOW`), with optional blinded EU Gemini `--judge`. |
 | `run_pipeline.py` | **Orchestrator** | Runs Stages 1 → 2 → Drop-Guard → Stage 3 in-process (both local corporate laptop and Cloud Run Job entrypoint). |
 | `tests/` | **Unit Tests** | Offline unit tests (`python3 -m unittest discover -s tests -v`). |
@@ -47,7 +47,7 @@ python run_pipeline.py --bypass-proxy --workers 4 --run-vertex-import --material
 # Daily incremental refresh (only re-parses changed revids & only sends changed pages to Vertex Layout Parser)
 python run_pipeline.py --bypass-proxy --workers 4 --run-vertex-import --use-incremental-manifest --materialize-export-table
 
-# Update Vertex AI Search schema only (enables categories for retrieval, filtering, search, and dynamic faceting with zero re-import)
+# Update Vertex AI Search schema only (enables `retrievable: true` on `categories` with zero re-import)
 python 3_deploy_gcp.py --steps update-schema
 ```
 *(Add `--cookie-file cookies.txt` if MediaWiki SSO requires cookies, or `--no-wait` to submit Vertex imports asynchronously.)*
