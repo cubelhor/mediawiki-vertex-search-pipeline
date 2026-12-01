@@ -196,6 +196,40 @@ class EvaluateDatastoresTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _eval.validate_model_id("../evil")
 
+    def test_resolve_targets_filters_to_requested_datastores_and_matches_display_name(self) -> None:
+        from google.cloud import discoveryengine_v1 as v1
+
+        eng_client = MagicMock()
+        eng_client.list_engines.return_value = [
+            SimpleNamespace(name="projects/p/locations/eu/collections/default_collection/engines/unrelated-app-99", display_name="Unrelated HR App", data_store_ids=["other-hr-ds"]),
+            SimpleNamespace(name="projects/p/locations/eu/collections/default_collection/engines/multi-ds-app", display_name="Combined App", data_store_ids=["gemini-enterprise-wiki-html-native", "other-hr-ds"]),
+            SimpleNamespace(name="projects/p/locations/eu/collections/default_collection/engines/other-test-app", display_name="Someone Elses Test", data_store_ids=["gemini-enterprise-wiki-html-native"]),
+            SimpleNamespace(name="projects/p/locations/eu/collections/default_collection/engines/ge-html-raw-aow_1234", display_name="GE-html-raw-AOW", data_store_ids=["gemini-enterprise-wiki-html-native"]),
+            SimpleNamespace(name="projects/p/locations/eu/collections/default_collection/engines/ge-html-proc_5678", display_name="GE-html-processed-AOW", data_store_ids=["gemini-enterprise-wiki-html-chunked"]),
+        ]
+        ds_client = MagicMock()
+        ds_client.get_data_store.side_effect = [
+            SimpleNamespace(content_config=v1.DataStore.ContentConfig.CONTENT_REQUIRED),
+            SimpleNamespace(content_config=v1.DataStore.ContentConfig.NO_CONTENT),
+        ]
+
+        resolved = _eval.resolve_targets(
+            project_id="prj-demo-12345",
+            location="eu",
+            target_specs=[
+                "GE-html-raw-AOW=gemini-enterprise-wiki-html-native",
+                "GE-html-processed-AOW=gemini-enterprise-wiki-html-chunked",
+            ],
+            dry_run=False,
+            engine_client=eng_client,
+            datastore_client=ds_client,
+        )
+        self.assertEqual(len(resolved), 2)
+        self.assertEqual(resolved[0].engine_id, "ge-html-raw-aow_1234")
+        self.assertTrue(resolved[0].is_unstructured)
+        self.assertEqual(resolved[1].engine_id, "ge-html-proc_5678")
+        self.assertFalse(resolved[1].is_unstructured)
+
 
 if __name__ == "__main__":
     unittest.main()

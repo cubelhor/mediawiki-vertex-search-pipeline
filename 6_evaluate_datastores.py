@@ -404,29 +404,19 @@ def resolve_targets(
     location: str,
     target_specs: Sequence[str],
     dry_run: bool = False,
+    engine_client: Any = None,
+    datastore_client: Any = None,
 ) -> List[ResolvedTarget]:
-    """Resolve CLI `--targets` entries (`datastore_id` or `label=datastore_id` or `label=datastore_id:engine_id`)."""
+    """Resolve ONLY the explicitly listed `--targets` (`label=datastore_id` or `label=datastore_id:engine_id`).
+
+    When `:engine_id` is omitted, looks up ONLY engines attached to the explicitly requested datastore IDs and
+    prefers an exact match on `engine.display_name == label` (or `engine_id == label`), ignoring all other
+    unrelated datastores/apps in the project.
+    """
     proj = validate_gcp_project(project_id)
     loc = validate_location(location)
 
-    engine_by_ds: Dict[str, str] = {}
-    if not dry_run:
-        from google.cloud import discoveryengine_v1 as v1
-
-        opts = _get_client_options(loc)
-        parent = f"projects/{proj}/locations/{loc}/collections/default_collection"
-        try:
-            eng_client = v1.EngineServiceClient(client_options=opts)
-            for eng in eng_client.list_engines(parent=parent):
-                ds_ids = list(getattr(eng, "data_store_ids", []) or [])
-                if len(ds_ids) == 1:
-                    eng_id = str(eng.name).split("/")[-1]
-                    engine_by_ds.setdefault(ds_ids[0], eng_id)
-            logger.info("Auto-discovered %d single-datastore AI App Engine(s) in %s/%s.", len(engine_by_ds), proj, loc)
-        except Exception as exc:
-            logger.warning("Could not list Engines automatically (%s); will query datastores directly or use explicit engine IDs.", exc)
-
-    resolved: List[ResolvedTarget] = []
+    parsed_specs: List[Tuple[str, str, Optional[str]]] = []
     for raw in target_specs:
         if "=" in raw:
             label, rhs = raw.split("=", 1)
@@ -439,9 +429,65 @@ def resolve_targets(
             ds_id, eng_id = (p.strip() for p in rhs.split(":", 1))
         else:
             ds_id = rhs.strip()
-            eng_id = engine_by_ds.get(ds_id)
+            eng_id = None
 
         validate_resource_id(ds_id)
+        if eng_id:
+            validate_resource_id(eng_id)
+        parsed_specs.append((label, ds_id, eng_id))
+
+    requested_ds_ids = {ds_id for _, ds_id, _ in parsed_specs}
+    needs_engine_lookup = any(eng_id is None for _, _, eng_id in parsed_specs)
+
+    # Map requested datastore_id -> list of (eng_id, display_name) for engines ONLY bound to that requested datastore
+    engines_for_ds: Dict[str, List[Tuple[str, str]]] = {ds_id: [] for ds_id in requested_ds_ids}
+    if not dry_run and needs_engine_lookup:
+        from google.cloud import discoveryengine_v1 as v1
+
+        opts = _get_client_options(loc)
+        parent = f"projects/{proj}/locations/{loc}/collections/default_collection"
+        try:
+            eng_client = engine_client or v1.EngineServiceClient(client_options=opts)
+            for eng in eng_client.list_engines(parent=parent):
+                ds_ids = list(getattr(eng, "data_store_ids", []) or [])
+                if len(ds_ids) == 1 and ds_ids[0] in requested_ds_ids:
+                    e_id = str(eng.name).split("/")[-1]
+                    disp = str(getattr(eng, "display_name", "") or "").strip()
+                    engines_for_ds[ds_ids[0]].append((e_id, disp))
+            matched_total = sum(len(v) for v in engines_for_ds.values())
+            logger.info(
+                "Matched %d Engine(s) strictly across the %d requested datastore(s) (ignoring all other apps in %s/%s).",
+                matched_total,
+                len(requested_ds_ids),
+                proj,
+                loc,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not list Engines automatically (%s); will query requested datastores directly or use explicit engine IDs.",
+                exc,
+            )
+
+    resolved: List[ResolvedTarget] = []
+    for label, ds_id, eng_id in parsed_specs:
+        if eng_id is None and not dry_run:
+            candidates = engines_for_ds.get(ds_id) or []
+            label_low = label.lower()
+            exact = [e_id for e_id, disp in candidates if disp.lower() == label_low or e_id.lower() == label_low]
+            if exact:
+                eng_id = exact[0]
+            elif len(candidates) == 1:
+                eng_id = candidates[0][0]
+            elif len(candidates) > 1:
+                logger.warning(
+                    "Multiple apps connect to %s (%s) and none matched label %r; specify `%s=%s:<engine_id>` to pin one.",
+                    ds_id,
+                    ", ".join(f"{disp} ({e_id})" for e_id, disp in candidates),
+                    label,
+                    label,
+                    ds_id,
+                )
+
         if eng_id:
             validate_resource_id(eng_id)
 
@@ -450,7 +496,7 @@ def resolve_targets(
             from google.cloud import discoveryengine_v1 as v1
 
             opts = _get_client_options(loc)
-            ds_client = v1.DataStoreServiceClient(client_options=opts)
+            ds_client = datastore_client or v1.DataStoreServiceClient(client_options=opts)
             ds_name = f"projects/{proj}/locations/{loc}/collections/default_collection/dataStores/{ds_id}"
             try:
                 ds_obj = ds_client.get_data_store(name=ds_name)
@@ -1058,14 +1104,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--targets",
         nargs="+",
         default=[
-            DEFAULT_HTML_NATIVE_DATASTORE_ID,
-            DEFAULT_HTML_CHUNKED_DATASTORE_ID,
-            DEFAULT_CHUNKED_DATASTORE_ID,
-            DEFAULT_RAW_DATASTORE_ID,
+            f"GE-html-raw-AOW={DEFAULT_HTML_NATIVE_DATASTORE_ID}",
+            f"GE-html-processed-AOW={DEFAULT_HTML_CHUNKED_DATASTORE_ID}",
+            f"GE-processed-AOW={DEFAULT_CHUNKED_DATASTORE_ID}",
+            f"GE-raw-AOW={DEFAULT_RAW_DATASTORE_ID}",
         ],
         help=(
-            "Target datastore IDs (or `label=datastore_id:engine_id` to pin a specific AI App Engine ID). "
-            "Single-datastore Engines are auto-discovered if `:engine_id` is omitted."
+            "Target specs (`label=datastore_id` or `label=datastore_id:engine_id`). "
+            "Defaults strictly to the 4 Airbus OpenWiki datastores and their matching connected AI Apps."
         ),
     )
     parser.add_argument("--vertex-project", default=DEFAULT_VERTEX_PROJECT)
