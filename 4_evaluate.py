@@ -35,6 +35,7 @@ import requests
 
 from wiki_utils import (
     DEFAULT_CHUNKED_DATASTORE_ID,
+    DEFAULT_GCP_REGION,
     DEFAULT_HTML_CHUNKED_DATASTORE_ID,
     DEFAULT_HTML_NATIVE_DATASTORE_ID,
     DEFAULT_RAW_DATASTORE_ID,
@@ -1014,7 +1015,7 @@ def run_evaluation(
     top_k: int = 10,
     enable_judge: bool = False,
     judge_project: Optional[str] = None,
-    judge_region: str = "europe-west4",
+    judge_region: str = DEFAULT_GCP_REGION,
     judge_model: str = "gemini-2.5-flash",
     dry_run: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
@@ -1124,7 +1125,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable Tier 2 blinded Vertex AI Gemini Judge for Completeness (0/0.5/1) & Groundedness (0/1).",
     )
     parser.add_argument("--judge-project", default=None, help="GCP project for Vertex Gemini Judge (default: --vertex-project).")
-    parser.add_argument("--judge-region", default="europe-west4", help="EU region for Gemini Judge (default: europe-west4).")
+    parser.add_argument(
+        "--judge-region",
+        default=DEFAULT_GCP_REGION,
+        help=f"EU region for Gemini Judge (default: {DEFAULT_GCP_REGION}).",
+    )
     parser.add_argument("--judge-model", default="gemini-2.5-flash", help="Vertex Gemini Judge model (default: gemini-2.5-flash).")
     parser.add_argument("--dry-run", action="store_true", help="Validate dataset & targets without calling GCP APIs.")
     return parser

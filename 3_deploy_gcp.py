@@ -279,15 +279,31 @@ def setup_bigquery_authorized_views(
         from google.cloud import bigquery
 
         bq = bigquery.Client(project=proj, location=bq_location)
+        dataset_locations: Dict[str, str] = {}
         for ds_id in (src_ds_name, view_ds_name):
             ds_full = f"{proj}.{ds_id}"
             try:
-                bq.get_dataset(ds_full)
+                existing_ds = bq.get_dataset(ds_full)
+                actual_loc = existing_ds.location or bq_location
+                dataset_locations[ds_id] = actual_loc
+                if actual_loc.lower() != bq_location.lower():
+                    logger.warning(
+                        "Existing BigQuery dataset `%s` is in location `%s` (configured default is `%s`); "
+                        "using `%s` for jobs targeting this dataset.",
+                        ds_full,
+                        actual_loc,
+                        bq_location,
+                        actual_loc,
+                    )
             except NotFound:
                 ds_obj = bigquery.Dataset(ds_full)
                 ds_obj.location = bq_location
                 bq.create_dataset(ds_obj, exists_ok=True)
+                dataset_locations[ds_id] = bq_location
                 logger.info("Created BigQuery dataset `%s` (%s)", ds_full, bq_location)
+
+        src_location = dataset_locations.get(src_ds_name, bq_location)
+        view_location = dataset_locations.get(view_ds_name, bq_location)
 
         src_table_ref = f"{proj}.{src_ds_name}.{src_tbl}"
         load_config = bigquery.LoadJobConfig(
@@ -295,9 +311,9 @@ def setup_bigquery_authorized_views(
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         )
-        bq.load_table_from_uri(gcs_bq_uri, src_table_ref, job_config=load_config).result()
+        bq.load_table_from_uri(gcs_bq_uri, src_table_ref, job_config=load_config, location=src_location).result()
         loaded = bq.get_table(src_table_ref)
-        logger.info("Loaded %d rows into native table `%s`", loaded.num_rows, src_table_ref)
+        logger.info("Loaded %d rows into native table `%s` (%s)", loaded.num_rows, src_table_ref, src_location)
 
         view_ref_str = f"{proj}.{view_ds_name}.{view_name}"
         try:
@@ -329,8 +345,8 @@ def setup_bigquery_authorized_views(
                 f"CREATE OR REPLACE TABLE `{proj}.{view_ds_name}.{exp_tbl}` AS\n"
                 f"SELECT * FROM `{proj}.{view_ds_name}.{view_name}`"
             )
-            bq.query(ctas_sql).result()
-            logger.info("Materialized physical export table `%s`", exp_ref_str)
+            bq.query(ctas_sql, location=view_location).result()
+            logger.info("Materialized physical export table `%s` (%s)", exp_ref_str, view_location)
 
 
 def _get_discovery_client_options(location: str):

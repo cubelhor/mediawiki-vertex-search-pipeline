@@ -21,8 +21,10 @@ from wiki_utils import (  # noqa: E402
     DEFAULT_BQ_PROJECT,
     DEFAULT_BQ_SOURCE_DATASET,
     DEFAULT_BQ_VIEW_DATASET,
+    DEFAULT_GCP_REGION,
     DEFAULT_GCS_BUCKET,
     DEFAULT_SOURCE_PROJECT,
+    DEFAULT_VERTEX_LOCATION,
     DEFAULT_VERTEX_PROJECT,
     DEFAULT_VERTEX_PROJECT_NUMBER,
     create_mediawiki_session,
@@ -251,13 +253,15 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
         from google.cloud import discoveryengine_v1 as v1
 
         self.assertEqual(DEFAULT_SOURCE_PROJECT, "prj-c9ec-ing-ds-dev-ec")
+        self.assertEqual(DEFAULT_GCP_REGION, "europe-west4")
         self.assertEqual(DEFAULT_BQ_PROJECT, "prj-c9ec-data-dom-dev-ec")
-        self.assertEqual(DEFAULT_BQ_LOCATION, "EU")
+        self.assertEqual(DEFAULT_BQ_LOCATION, "europe-west4")
         self.assertEqual(DEFAULT_GCS_BUCKET, "mediawiki-data-nov-25")
         self.assertEqual(DEFAULT_BQ_SOURCE_DATASET, "aow_nov_26")
         self.assertEqual(DEFAULT_BQ_VIEW_DATASET, "wiki_vertex_authorized")
         self.assertEqual(DEFAULT_VERTEX_PROJECT, "prj-7efd-everydai-dev-4f9a")
         self.assertEqual(DEFAULT_VERTEX_PROJECT_NUMBER, "7016082038")
+        self.assertEqual(DEFAULT_VERTEX_LOCATION, "eu")
 
         ds = _step3.build_unstructured_html_datastore_config("Test HTML DS", chunk_size=500)
         self.assertEqual(ds.content_config, v1.DataStore.ContentConfig.CONTENT_REQUIRED)

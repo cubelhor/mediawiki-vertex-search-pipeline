@@ -63,8 +63,8 @@ python 4_evaluate.py --dataset .\airbus_openwiki_golden_dataset_27.tsv --judge
 
 ---
 
-## Security & 3-Project Governance Notes
-- **Ingestion (`prj-c9ec-ing-ds-dev-ec`):** Cloud Run Job (`europe-west4`, Shared VPC `--vpc-egress=all-traffic`, subnet `100.90.29.64/26`) + GCS staging bucket `gs://mediawiki-data-nov-25` (`EU`).
-- **Data Domain (`prj-c9ec-data-dom-dev-ec`):** BigQuery base dataset `aow_nov_26` (`EU`) + shared Authorized View dataset `wiki_vertex_authorized` (`EU`).
-- **Consumer (`prj-7efd-everydai-dev-4f9a`):** Vertex AI Search (`eu`) datastores & AI Applications.
+## Security & 3-Project Governance Notes (`europe-west4`)
+- **Ingestion (`prj-c9ec-ing-ds-dev-ec`):** Artifact Registry (`europe-west4`), Cloud Build (`europe-west4`), Cloud Run Job (`europe-west4`, Shared VPC `--vpc-egress=all-traffic`, subnet `100.90.29.64/26`), and GCS staging bucket `gs://mediawiki-data-nov-25`.
+- **Data Domain (`prj-c9ec-data-dom-dev-ec`):** BigQuery base dataset `aow_nov_26` & Authorized View dataset `wiki_vertex_authorized` (defaults to `europe-west4` for new datasets; auto-detects existing dataset location for in-place compatibility).
+- **Consumer (`prj-7efd-everydai-dev-4f9a`):** Vertex AI Search (`eu` — Discovery Engine requires multi-region `eu`, `us`, or `global`) datastores & AI Applications; optional Gemini Judge in `europe-west4`.
 - See `cybersecurity_diagrams/CYBERSECURITY_ARCHITECTURE.md` for full network, firewall (`TCP 443` outbound), and auth sequence diagrams.
