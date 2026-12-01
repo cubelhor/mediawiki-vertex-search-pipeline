@@ -1,4 +1,4 @@
-"""Unit and integration invariant tests for the MediaWiki -> BigQuery -> Vertex AI Search pipeline."""
+"""Unit tests for the lean MediaWiki `action=parse` HTML pipeline (`wiki_utils`, `1_`–`3_`, `run_pipeline`)."""
 
 from __future__ import annotations
 
@@ -25,141 +25,230 @@ from wiki_utils import (  # noqa: E402
     DEFAULT_SOURCE_PROJECT,
     DEFAULT_VERTEX_PROJECT,
     DEFAULT_VERTEX_PROJECT_NUMBER,
-    backfill_missing_revisions,
-    build_page_title_index,
     create_mediawiki_session,
-    is_generator_advancing,
-    load_all_raw_pages,
-    load_all_template_records,
-    load_template_registry,
     make_rfc1034_id,
     maybe_login_mediawiki,
     mw_api_request,
-    resolve_page_by_title,
+    mw_canonical_title_key,
     safe_child_path,
 )
 
-_step3 = importlib.import_module("3_chunk_pages")
-_step5 = importlib.import_module("5_vertex_import_jsonl")
+_step1 = importlib.import_module("1_crawl_html")
+_step2 = importlib.import_module("2_chunk_html")
+_step3 = importlib.import_module("3_deploy_gcp")
 
 
-def _mock_resp(status_code: int = 200, json_data=None, text: str = "", headers=None):
+def _mock_resp(json_data=None, status_code: int = 200, text: str = "", headers=None):
     r = MagicMock()
     r.status_code = status_code
     r.headers = headers or {"Content-Type": "application/json; charset=utf-8"}
-    r.text = text
+    r.text = text or (json.dumps(json_data) if json_data is not None else "")
     r.raise_for_status = MagicMock()
-    if status_code >= 400:
-        import requests
-
-        r.raise_for_status.side_effect = requests.HTTPError(f"HTTP {status_code}")
     if json_data is not None:
         r.json = MagicMock(return_value=json_data)
     else:
-        r.json = MagicMock(side_effect=ValueError("No JSON object could be decoded"))
+        r.json = MagicMock(side_effect=ValueError("Non-JSON"))
     return r
 
 
-class MediaWikiPipelineTests(unittest.TestCase):
-    def test_maxlag_backoff_and_sso_diagnostics(self) -> None:
+SAMPLE_HTML = """
+<div class="mw-parser-output">
+  <div id="toc" class="toc"><h2>Contents</h2><ul><li>A</li><li>P</li></ul></div>
+  <p>Official reference page.</p>
+  <h2><span class="mw-headline" id="P">P</span><span class="mw-editsection">[edit]</span></h2>
+  <table class="wikitable" width="100%">
+    <tbody><tr>
+      <td><b><div id="PCP">PCP</div></b></td>
+      <td>Public Cloud Platform (<a href="/wiki/Category:IT_and_Software">Category:IT and Software</a>)</td>
+    </tr></tbody>
+  </table>
+  <table class="wikitable">
+    <tbody>
+      <tr><th>Code</th><th>Meaning</th><th>Domain</th></tr>
+      <tr><td>OP</td><td>Operative Planning</td><td>Finance</td></tr>
+      <tr><td>P2P</td><td>Procure to Pay</td><td>Finance</td></tr>
+    </tbody>
+  </table>
+  <h3><a href="https://service.example.com/kb/KB001">How do I request access?</a></h3>
+  <h3><span class="mw-headline" id="Sub_Notes">Sub Notes</span></h3>
+  <p>Run the helper:</p>
+  <pre>python run_pipeline.py --page-ids 3687</pre>
+  <div class="navbox">Should be stripped!</div>
+</div>
+"""
+
+
+class MediaWikiActionParsePipelineTests(unittest.TestCase):
+    def test_auth_maxlag_sso_and_security_validators(self) -> None:
         sess = MagicMock()
         sess.trust_env = True
         sess.get.side_effect = [
             _mock_resp(
-                200,
-                json_data={"error": {"code": "maxlag", "info": "7s lagged"}},
+                {"error": {"code": "maxlag", "info": "7s lagged"}},
                 headers={"Content-Type": "application/json", "Retry-After": "1"},
             ),
-            _mock_resp(200, json_data={"batchcomplete": "", "query": {"pages": {}}}),
+            _mock_resp({"batchcomplete": "", "query": {"pages": {}}}),
         ]
         with patch("time.sleep") as mock_sleep:
-            res = mw_api_request(sess, "https://aow.eu.airbus.corp/api.php", params={"action": "query"})
+            res = mw_api_request(sess, "https://wiki.example.com/api.php", params={"action": "query"})
             self.assertIn("query", res)
             mock_sleep.assert_called_once_with(1.0)
 
         sess_sso = MagicMock()
         sess_sso.trust_env = True
         sess_sso.get.return_value = _mock_resp(
-            200,
-            json_data=None,
-            text="<html><body>Airbus SSO</body></html>",
-            headers={"Content-Type": "text/html"},
+            json_data=None, text="<html><body>SSO Login</body></html>", headers={"Content-Type": "text/html"}
         )
         with self.assertRaisesRegex(RuntimeError, "SSO"):
-            mw_api_request(sess_sso, "https://aow.eu.airbus.corp/api.php", params={"action": "query"})
+            mw_api_request(sess_sso, "https://wiki.example.com/api.php", params={"action": "query"})
 
-    def test_idempotent_login_and_cookie_jar(self) -> None:
-        sess = MagicMock()
-        sess._mw_logged_in = False
-        sess.trust_env = True
-        sess.get.return_value = _mock_resp(200, json_data={"query": {"tokens": {"logintoken": "tok+\\"}}})
-        sess.post.return_value = _mock_resp(200, json_data={"login": {"result": "Success"}})
+        sess_login = MagicMock()
+        sess_login._mw_logged_in = False
+        sess_login.trust_env = True
+        sess_login.get.return_value = _mock_resp({"query": {"tokens": {"logintoken": "tok+\\"}}})
+        sess_login.post.return_value = _mock_resp({"login": {"result": "Success"}})
         with patch.dict("os.environ", {"MEDIAWIKI_BOT_USER": "bot@sync", "MEDIAWIKI_BOT_PASSWORD": "secret"}):
-            maybe_login_mediawiki(sess, "https://aow.eu.airbus.corp/api.php")
-            maybe_login_mediawiki(sess, "https://aow.eu.airbus.corp/api.php")
-        self.assertEqual(sess.post.call_count, 1)
+            maybe_login_mediawiki(sess_login, "https://wiki.example.com/api.php")
+            maybe_login_mediawiki(sess_login, "https://wiki.example.com/api.php")
+        self.assertEqual(sess_login.post.call_count, 1)
 
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
             tf.write("# Netscape HTTP Cookie File\n")
-            tf.write("aow.eu.airbus.corp\tFALSE\t/\tTRUE\t0\taow_session\tabc123xyz\n")
+            tf.write("wiki.example.com\tFALSE\t/\tTRUE\t0\tsession_id\tabc123\n")
             cookie_path = tf.name
         try:
-            cookie_sess = create_mediawiki_session(bypass_proxy=True, cookie_file=cookie_path)
-            self.assertEqual(cookie_sess.cookies.get("aow_session"), "abc123xyz")
-            self.assertFalse(cookie_sess.trust_env)
+            cs = create_mediawiki_session(bypass_proxy=True, cookie_file=cookie_path)
+            self.assertEqual(cs.cookies.get("session_id"), "abc123")
+            self.assertFalse(cs.trust_env)
         finally:
             Path(cookie_path).unlink(missing_ok=True)
 
-    def test_revision_backfill_and_continuation_state(self) -> None:
-        self.assertFalse(is_generator_advancing({"clcontinue": "12|Foo", "continue": "||revisions|info"}))
-        self.assertTrue(is_generator_advancing({"gapcontinue": "NextPage", "continue": "gapcontinue||"}))
-
-        sess_bf = MagicMock()
-        sess_bf.trust_env = True
-        sess_bf.get.return_value = _mock_resp(
-            200,
-            json_data={
-                "query": {
-                    "pages": {
-                        "42": {
-                            "pageid": 42,
-                            "ns": 100,
-                            "title": "LGSIM:Huge",
-                            "revisions": [{"slots": {"main": {"contentmodel": "wikitext", "*": "Body!"}}}],
-                        }
-                    }
-                }
-            },
-        )
-        batch = {"42": {"pageid": 42, "ns": 100, "title": "LGSIM:Huge"}}
-        self.assertEqual(backfill_missing_revisions(sess_bf, "https://aow.eu.airbus.corp/api.php", batch), 1)
-        self.assertEqual(batch["42"]["revisions"][0]["slots"]["main"]["*"], "Body!")
-
-    def test_chunk_classifier_whole_word_boundaries(self) -> None:
-        # Substrings like "dataset" (`set`) or "runway" (`run`) must NOT falsely trigger "operational"
-        self.assertEqual(_step3.classify_chunk("The dataset describes the runway overview."), "conceptual")
-        self.assertEqual(_step3.classify_chunk("Part number 31073 supplied for A320 aircraft."), "reference")
-        self.assertEqual(_step3.classify_chunk("Run SetupToolbox.m to compile the code."), "operational")
-
-    def test_security_validators_and_fence_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p_trav = safe_child_path(Path(tmp), "../../evil.json")
+            p_trav = safe_child_path(Path(tmp), "../../evil.html")
             self.assertTrue(p_trav.is_relative_to(Path(tmp).resolve()))
-            p_win = safe_child_path(Path(tmp), "CON.json")
-            self.assertEqual(p_win.name, "mw_CON.json")
+            self.assertEqual(safe_child_path(Path(tmp), "CON.html").name, "mw_CON.html")
 
-        self.assertEqual(make_rfc1034_id("chunk_10000_001"), "chunk-10000-001")
+        self.assertEqual(make_rfc1034_id("html_chunk_100_001"), "html-chunk-100-001")
         with self.assertRaises(ValueError):
-            _step5.validate_bq_identifier("bad-table; DROP TABLE x")
+            _step3.validate_bq_identifier("bad; DROP TABLE x")
 
-        md_with_code = "## Intro\n\n```python\n## comment inside code\nx = 1\n\ny = 2\n```\n"
-        secs = _step3.split_hierarchical_sections(md_with_code)
-        self.assertEqual(len(secs), 1)
-        wins = _step3.split_section_into_windows(secs[0][1], max_tokens=200)
-        self.assertEqual(len(wins), 1)
-        self.assertEqual(wins[0].count("```"), 2)
+    def test_html_sanitizer_strips_active_content_and_escapes_headers(self) -> None:
+        unsafe = (
+            '<div onclick="alert(1)"><script>evil()</script>'
+            '<iframe src="https://evil.example"></iframe>'
+            '<a href="javascript:alert(1)">Bad</a>'
+            '<a href="https://example.com/ok">Ok</a><p>Safe</p></div>'
+        )
+        doc = _step1.build_standalone_html_document(
+            title='Page <img src=x onerror="x">',
+            body_html=unsafe,
+            aliases=["A<script>1</script>"],
+            categories=["Cat & Co"],
+        )
+        self.assertNotIn("<script>", doc)
+        self.assertNotIn("<iframe", doc)
+        self.assertNotIn("onclick=", doc)
+        self.assertNotIn("javascript:", doc)
+        self.assertIn("&lt;img src=x onerror=&quot;x&quot;&gt;", doc)
+        self.assertIn("Cat &amp; Co", doc)
+        self.assertIn('href="https://example.com/ok"', doc)
 
-    def test_orchestrator_recentchanges_and_empty_gcs_prefix(self) -> None:
+    def test_redirect_discovery_avoids_generator_redirects_conflict(self) -> None:
+        sess = MagicMock()
+        sess.trust_env = True
+        sess.get.side_effect = [
+            _mock_resp({"query": {"allpages": [{"pageid": 10, "ns": 0, "title": "Acronyms"}]}}),
+            _mock_resp({"query": {"redirects": [{"from": "Acronyms", "to": "Abbreviations"}]}}),
+        ]
+        aliases = _step1._discover_redirect_aliases(sess, "https://wiki.example.com/api.php", [(0, "Main")])
+        self.assertEqual(aliases[mw_canonical_title_key("Abbreviations")], ["Acronyms"])
+        for call in sess.get.call_args_list:
+            params = call.kwargs.get("params") or {}
+            self.assertFalse(params.get("generator") == "allpages" and "redirects" in params)
+
+    def test_crawl_incremental_revid_cache_and_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "parsed_html"
+            meta_payload = {
+                "query": {
+                    "pages": [
+                        {
+                            "pageid": 3687,
+                            "ns": 0,
+                            "title": "Abbreviations",
+                            "fullurl": "https://wiki.example.com/wiki/Abbreviations",
+                            "lastrevid": 9001,
+                            "touched": "2026-11-10T12:34:27Z",
+                            "categories": [{"title": "Category:Abbreviations"}],
+                            "revisions": [{"revid": 9001, "timestamp": "2026-11-10T12:34:27Z"}],
+                            "linkshere": [{"title": "Acronyms", "redirect": True}],
+                        }
+                    ]
+                }
+            }
+            sess1 = MagicMock(trust_env=True, _mw_logged_in=True, cookies=[], headers={}, verify=True)
+            sess1.get.side_effect = [
+                _mock_resp(meta_payload),
+                _mock_resp({"parse": {"title": "Abbreviations", "pageid": 3687, "text": SAMPLE_HTML, "categories": []}}),
+            ]
+            m1 = _step1.crawl_parsed_html_wiki(output_dir=out_dir, page_ids=[3687], workers=1, session=sess1)
+            self.assertEqual((m1["parsed_count"], m1["reused_count"]), (1, 0))
+            self.assertTrue((out_dir / "pages" / "page-3687.html").is_file())
+
+            # Re-run with unchanged revid -> 0 action=parse calls and empty incremental manifest
+            sess2 = MagicMock(trust_env=True, _mw_logged_in=True, cookies=[], headers={}, verify=True)
+            sess2.get.side_effect = [_mock_resp(meta_payload)]
+            m2 = _step1.crawl_parsed_html_wiki(output_dir=out_dir, page_ids=[3687], workers=1, session=sess2)
+            self.assertEqual((m2["parsed_count"], m2["reused_count"], sess2.get.call_count), (0, 1, 1))
+            self.assertEqual((out_dir / "metadata_incremental.jsonl").stat().st_size, 0)
+
+    def test_html_chunker_tables_heading_links_code_fences_and_bq_schema(self) -> None:
+        self.assertEqual(_step2.classify_chunk("The dataset describes the runway overview."), "conceptual")
+        self.assertEqual(_step2.classify_chunk("Part number 31073 for aircraft."), "reference")
+        self.assertEqual(_step2.classify_chunk("Run script to compile the code."), "operational")
+
+        standalone = _step1.build_standalone_html_document(
+            title="Abbreviations", body_html=SAMPLE_HTML, aliases=["Acronyms"], categories=["Docs"]
+        )
+        chunks = _step2.chunk_parsed_html_page(
+            page_meta={
+                "page_id": 3687,
+                "ns": 0,
+                "title": "Abbreviations",
+                "uri": "https://wiki.example.com/wiki/Abbreviations",
+                "aliases": ["Acronyms"],
+                "categories": ["Docs"],
+                "updated_at": "2026-11-10T12:34:27Z",
+                "html_file": "page-3687.html",
+            },
+            html_text=standalone,
+            max_tokens=450,
+            min_merge_tokens=1,
+        )
+        combined = "\n".join(c["content"] for c in chunks)
+        self.assertNotIn("Should be stripped!", combined)
+        self.assertNotIn("[edit]", combined)
+        self.assertIn("- **PCP**: Public Cloud Platform", combined)
+        # Heading-embedded external link preserved even when bodyless!
+        self.assertIn("https://service.example.com/kb/KB001", combined)
+
+        p_chunk = next(c for c in chunks if c["section_title"] == "P")
+        self.assertEqual(p_chunk["uri"], "https://wiki.example.com/wiki/Abbreviations#P")
+        self.assertEqual(p_chunk["content"].count("| --- | --- | --- |"), 1)
+
+        sub_chunk = next(c for c in chunks if c["section_title"] == "P > Sub Notes")
+        self.assertEqual(sub_chunk["uri"], "https://wiki.example.com/wiki/Abbreviations#Sub_Notes")
+        self.assertIn("```\npython run_pipeline.py --page-ids 3687\n```", sub_chunk["content"])
+
+        expected_cols = {f.name for f in _step3.get_bq_schema_fields()}
+        rfc_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+        for row in chunks:
+            self.assertEqual(set(row.keys()), expected_cols)
+            self.assertTrue(rfc_re.match(row["id"]))
+
+    def test_deploy_config_defaults_zero_change_skip_and_orchestrator_dry_run(self) -> None:
+        from google.cloud import discoveryengine_v1 as v1
+
         self.assertEqual(DEFAULT_SOURCE_PROJECT, "prj-c9ec-ing-ds-dev-ec")
         self.assertEqual(DEFAULT_BQ_PROJECT, "prj-c9ec-data-dom-dev-ec")
         self.assertEqual(DEFAULT_BQ_LOCATION, "EU")
@@ -168,56 +257,66 @@ class MediaWikiPipelineTests(unittest.TestCase):
         self.assertEqual(DEFAULT_BQ_VIEW_DATASET, "wiki_vertex_authorized")
         self.assertEqual(DEFAULT_VERTEX_PROJECT, "prj-7efd-everydai-dev-4f9a")
         self.assertEqual(DEFAULT_VERTEX_PROJECT_NUMBER, "7016082038")
-        parsed = run_pipeline.build_parser().parse_args(["--skip-crawl", "--dry-run"])
-        self.assertEqual(parsed.source_project, "prj-c9ec-ing-ds-dev-ec")
-        self.assertEqual(parsed.bq_project, "prj-c9ec-data-dom-dev-ec")
-        self.assertEqual(parsed.vertex_project, "prj-7efd-everydai-dev-4f9a")
-        view_sql = _step5.build_authorized_view_sql(
-            parsed.bq_project, parsed.bq_source_dataset, "wiki_option1_raw_templates"
-        )
-        self.assertIn("`prj-c9ec-data-dom-dev-ec.aow_nov_26.wiki_option1_raw_templates`", view_sql)
 
-        specs = _step5.build_option_specs("", "raw-ds", "chunk-ds")
-        self.assertEqual(specs[0].gcs_bq_blob, "option1_raw/raw_with_templates_bq.jsonl")
-        self.assertEqual(specs[1].gcs_bq_blob, "option2_chunked/chunks_bq.jsonl")
+        ds = _step3.build_unstructured_html_datastore_config("Test HTML DS", chunk_size=500)
+        self.assertEqual(ds.content_config, v1.DataStore.ContentConfig.CONTENT_REQUIRED)
+        self.assertEqual(ds.document_processing_config.chunking_config.layout_based_chunking_config.chunk_size, 500)
+        self.assertTrue(ds.document_processing_config.chunking_config.layout_based_chunking_config.include_ancestor_headings)
+        self.assertIn("navbox", list(ds.document_processing_config.default_parsing_config.layout_parsing_config.exclude_html_classes))
 
-        with (
-            patch("run_pipeline.create_mediawiki_session"),
-            patch("run_pipeline.maybe_login_mediawiki"),
-            patch("run_pipeline.mw_api_request") as mreq,
-        ):
-            mreq.side_effect = [
-                {"query": {"recentchanges": []}},
-                {"query": {"logevents": []}},
-                {"query": {"logevents": []}},
-            ]
-            changed, _ = run_pipeline.has_mediawiki_changes_since(
-                "https://aow.eu.airbus.corp/api.php", "2026-11-24T00:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed_dir = Path(tmp) / "parsed_html"
+            (parsed_dir / "pages").mkdir(parents=True)
+            standalone = _step1.build_standalone_html_document("Abbreviations", SAMPLE_HTML, ["Acronyms"], ["Docs"])
+            (parsed_dir / "pages" / "page-3687.html").write_text(standalone, encoding="utf-8")
+            (parsed_dir / "metadata.jsonl").write_text('{"id":"page-3687"}\n', encoding="utf-8")
+            (parsed_dir / "metadata_incremental.jsonl").write_text("", encoding="utf-8")
+            (parsed_dir / "pages_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "total_pages": 1,
+                        "parsed_count": 1,
+                        "reused_count": 0,
+                        "failed_ids": [],
+                        "pages": [
+                            {
+                                "id": "page-3687",
+                                "page_id": 3687,
+                                "ns": 0,
+                                "title": "Abbreviations",
+                                "uri": "https://wiki.example.com/wiki/Abbreviations",
+                                "aliases": ["Acronyms"],
+                                "categories": ["Docs"],
+                                "updated_at": "2026-11-10T12:34:27Z",
+                                "html_file": "page-3687.html",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
             )
-            self.assertFalse(changed)
 
-    def test_local_generated_datasets_if_present(self) -> None:
-        opt1_path = REPO / "wikimedia-data/jsonl-for-vertex/rawapi/raw_with_templates_bq.jsonl"
-        opt2_path = REPO / "wikimedia-data/jsonl-for-vertex/chunks/chunks_bq.jsonl"
-        if not opt1_path.exists() or not opt2_path.exists():
-            self.skipTest("Local wikimedia-data/ not present (expected in clean CI / Cloud Build).")
+            # Empty incremental manifest skips Vertex HTML import completely
+            specs = _step3.build_option_specs(parsed_html_dir=parsed_dir)
+            with patch.object(_step3, "ensure_datastore") as mock_ensure:
+                _step3.import_into_vertex_datastores(
+                    bq_project=DEFAULT_BQ_PROJECT,
+                    bucket_name=DEFAULT_GCS_BUCKET,
+                    view_dataset_id=DEFAULT_BQ_VIEW_DATASET,
+                    vertex_project=DEFAULT_VERTEX_PROJECT,
+                    vertex_location="eu",
+                    specs=[s for s in specs if s.key == "html_native"],
+                    reconciliation_mode="auto",
+                    use_incremental_manifest=True,
+                    dry_run=False,
+                )
+                mock_ensure.assert_not_called()
 
-        all_tpls = load_all_template_records(REPO / "wikimedia-data/templates")
-        tpls = load_template_registry(records=all_tpls)
-        pages = load_all_raw_pages(REPO / "wikimedia-data/raw_api", template_registry=tpls)
-        idx = build_page_title_index(pages)
-
-        dqv = resolve_page_by_title("DAT", idx, follow_redirects=True)
-        self.assertIsNotNone(dqv)
-        self.assertEqual(dqv.title, "Data Quick View")
-        self.assertIn("DAT", dqv.aliases)
-
-        rfc_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-        opt1_rows = [json.loads(ln) for ln in opt1_path.read_text(encoding="utf-8").splitlines()]
-        opt2_rows = [json.loads(ln) for ln in opt2_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(set(opt1_rows[0].keys()), set(opt2_rows[0].keys()))
-        self.assertTrue(all(rfc_re.match(r["id"]) and r["content"].strip() for r in opt1_rows))
-        self.assertTrue(all(rfc_re.match(r["id"]) and r["content"].strip() for r in opt2_rows))
+            # Orchestrator dry-run end-to-end
+            run_pipeline.main(
+                ["--skip-crawl", "--parsed-dir", str(parsed_dir), "--limit", "1", "--run-vertex-import", "--dry-run"]
+            )
+            self.assertTrue((parsed_dir / "chunks_bq.jsonl").is_file())
 
 
 if __name__ == "__main__":

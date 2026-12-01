@@ -44,7 +44,7 @@ from wiki_utils import (
     safe_child_path,
 )
 
-logger = get_logger("6_evaluate_datastores")
+logger = get_logger("4_evaluate")
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = ROOT / "eval_results"
 

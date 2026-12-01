@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import html
-import importlib
 import json
 import re
 import threading
@@ -36,6 +35,7 @@ from wiki_utils import (
     canonical_wiki_uri,
     clean_category_name,
     create_mediawiki_session,
+    discover_all_knowledge_namespaces,
     get_logger,
     is_generator_advancing,
     make_rfc1034_id,
@@ -48,9 +48,7 @@ from wiki_utils import (
     validate_https_url,
 )
 
-_step0 = importlib.import_module("0_mediawiki_download")
-
-logger = get_logger("crawl_parse_html")
+logger = get_logger("1_crawl_html")
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = ROOT / "wikimedia-data" / "parsed_html"
 DEFAULT_HTML_GCS_SUBDIR = "option1_html"
@@ -401,7 +399,7 @@ def discover_pages_metadata(
                 row["uri"] = canonical_wiki_uri(row["title"])
         return result[:limit] if limit else result
 
-    ns_list = list(namespaces) if namespaces is not None else _step0.discover_all_knowledge_namespaces(session, base_url)
+    ns_list = list(namespaces) if namespaces is not None else discover_all_knowledge_namespaces(session, base_url)
     logger.info(
         "Pass 1 metadata discovery across namespaces: %s",
         ", ".join(f"{ns_id}:{ns_name}" for ns_id, ns_name in ns_list),
@@ -784,7 +782,6 @@ def main() -> None:
         description="Crawl MediaWiki via action=parse (rendered HTML) and emit Option 1 GCS metadata manifests."
     )
     add_common_mediawiki_cli_args(parser)
-    parser.add_argument("--api-url", default=DEFAULT_API_URL, help="MediaWiki api.php HTTPS URL (default: %(default)s).")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--gcs-bucket", default=DEFAULT_GCS_BUCKET)
     parser.add_argument("--gcs-prefix", default=DEFAULT_GCS_PREFIX)

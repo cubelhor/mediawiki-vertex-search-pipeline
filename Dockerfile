@@ -28,24 +28,17 @@ WORKDIR /app
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# Copy only the pipeline scripts (wikimedia-data/, tests/, and secrets are excluded by .dockerignore)
+# Copy only the lean action=parse pipeline modules (wikimedia-data/, tests/, diagrams, and secrets excluded)
 COPY wiki_utils.py \
-     0_mediawiki_download.py \
-     1_fetch_templates.py \
-     1b_build_raw_with_templates_jsonl.py \
-     2_clean_wikitext.py \
-     3_chunk_pages.py \
-     4_generate_vertex_jsonl.py \
-     5_vertex_import_jsonl.py \
-     crawl_parse_html.py \
-     html_to_bq_chunks.py \
+     1_crawl_html.py \
+     2_chunk_html.py \
+     3_deploy_gcp.py \
+     4_evaluate.py \
      run_pipeline.py \
-     run_parse_pipeline.py \
      /app/
 
-# Writable working data directory backed by Cloud Run in-memory tmpfs
 RUN mkdir -p /app/wikimedia-data && chown -R appuser:appuser /app
 
 USER appuser
 
-ENTRYPOINT ["python", "/app/run_parse_pipeline.py"]
+ENTRYPOINT ["python", "/app/run_pipeline.py"]

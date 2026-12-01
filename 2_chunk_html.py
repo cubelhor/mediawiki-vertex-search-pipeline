@@ -1,15 +1,15 @@
-"""Convert `action=parse` rendered MediaWiki HTML pages into clean ~450-token Markdown chunks for BigQuery (Option 2).
+"""Stage 2 (Option 2): Convert `action=parse` MediaWiki HTML into clean ~450-token Markdown chunks for BigQuery.
 
-Reads the exact `pages/*.html` and `pages_manifest.json` produced by `crawl_parse_html.py` (no second MediaWiki crawl),
-parses HTML using Python's standard-library `html.parser` (zero extra dependencies), strips navboxes/TOC/CSS clutter,
-preserves clean Markdown tables & heading breadcrumbs (`H2 > H3`) with exact `#section` anchor URIs, and emits the
-standard 18-column BigQuery JSONL schema (`chunks_bq.jsonl`) + Vertex struct JSONL (`chunks-for-vertexai.jsonl`).
+Reads `pages/*.html` and `pages_manifest.json` produced by `1_crawl_html.py` (no second MediaWiki crawl),
+uses only Python's standard-library `html.parser` (zero extra dependencies), strips navboxes/TOC/CSS clutter,
+preserves clean single-separator Markdown tables, preserves external links inside `<h2>`/`<h3>` headings,
+captures hierarchical breadcrumbs (`H2 > H3`) + `#section` anchor URIs, and emits the 18-column BigQuery JSONL
+(`chunks_bq.jsonl`) + Vertex struct JSONL (`chunks-for-vertexai.jsonl`).
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import re
 from dataclasses import dataclass
@@ -27,9 +27,7 @@ from wiki_utils import (
     to_vertex_struct_doc,
 )
 
-_step3 = importlib.import_module("3_chunk_pages")
-
-logger = get_logger("html_to_bq_chunks")
+logger = get_logger("2_chunk_html")
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PARSED_DIR = ROOT / "wikimedia-data" / "parsed_html"
 
@@ -55,6 +53,279 @@ _VOID_TAGS = frozenset(
 _EXTERNAL_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+_OPERATIONAL_WORDS_RE = re.compile(
+    r"\b(?:run|build|compile|copy|check|update|execute|install|open|rename|generate|test|debug|create|load|follow|select|initialise|initialize|configure|set)\b",
+    re.IGNORECASE,
+)
+_REFERENCE_WORDS_RE = re.compile(
+    r"\b(?:part number|program|supplier|surface|aircraft|equipped|component specification|document|model|logic|version|fin)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_chunk(text: str) -> str:
+    """Classify a chunk using whole-word boundaries (avoiding substring matches like `dataset` -> `set`)."""
+    if _OPERATIONAL_WORDS_RE.search(text):
+        return "operational"
+    if _REFERENCE_WORDS_RE.search(text):
+        return "reference"
+    return "conceptual"
+
+
+def _split_into_atomic_blocks(section_text: str) -> List[str]:
+    """Split Markdown into paragraph/table/list blocks while keeping fenced ``` code blocks atomic."""
+    blocks: List[str] = []
+    buf: List[str] = []
+    in_fence = False
+
+    for line in section_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_fence and buf and any(x.strip() for x in buf):
+                blocks.append("\n".join(buf).strip())
+                buf = [line]
+                in_fence = True
+            elif in_fence:
+                buf.append(line)
+                blocks.append("\n".join(buf).strip())
+                buf = []
+                in_fence = False
+            else:
+                buf = [line]
+                in_fence = True
+            continue
+
+        if in_fence:
+            buf.append(line)
+            continue
+
+        if not stripped:
+            if buf and any(x.strip() for x in buf):
+                blocks.append("\n".join(buf).strip())
+                buf = []
+        else:
+            buf.append(line)
+
+    if buf and any(x.strip() for x in buf):
+        if in_fence:
+            buf.append("```")
+        blocks.append("\n".join(buf).strip())
+
+    return [b for b in blocks if b]
+
+
+def _split_oversized_prose_or_line(text: str, max_tokens: int) -> List[str]:
+    """Split a long single line or paragraph by sentence boundaries, with word-level fallback."""
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
+    out: List[str] = []
+    acc: List[str] = []
+    acc_tokens = 0
+
+    for sentence in sentences:
+        st = estimate_tokens(sentence)
+        if st > max_tokens:
+            if acc:
+                out.append(" ".join(acc))
+                acc = []
+                acc_tokens = 0
+            words = sentence.split()
+            w_group: List[str] = []
+            for w in words:
+                if w_group and estimate_tokens(" ".join(w_group + [w])) > max_tokens:
+                    out.append(" ".join(w_group))
+                    w_group = [w]
+                else:
+                    w_group.append(w)
+            if w_group:
+                out.append(" ".join(w_group))
+            continue
+
+        if acc and acc_tokens + st > max_tokens:
+            out.append(" ".join(acc))
+            acc = [sentence]
+            acc_tokens = st
+        else:
+            acc.append(sentence)
+            acc_tokens += st
+
+    if acc:
+        out.append(" ".join(acc))
+    return out
+
+
+def _coalesce_small_windows(windows: List[str], max_tokens: int, min_tokens: int = 35) -> List[str]:
+    """Merge tiny lead-in or trailing micro-chunks (`< min_tokens`) into an adjacent chunk in the same section."""
+    if len(windows) <= 1:
+        return windows
+
+    items = list(windows)
+    idx = 0
+    while idx < len(items):
+        tok = estimate_tokens(items[idx])
+        if tok >= min_tokens:
+            idx += 1
+            continue
+
+        stripped = items[idx].rstrip()
+        looks_like_lead_in = stripped.endswith(":") or (stripped.startswith("**") and stripped.endswith("**"))
+
+        if looks_like_lead_in and idx + 1 < len(items):
+            if tok + estimate_tokens(items[idx + 1]) <= max_tokens + 45:
+                items[idx + 1] = f"{items[idx]}\n\n{items[idx + 1]}"
+                items.pop(idx)
+                continue
+
+        if idx > 0 and estimate_tokens(items[idx - 1]) + tok <= max_tokens + 45:
+            items[idx - 1] = f"{items[idx - 1]}\n\n{items[idx]}"
+            items.pop(idx)
+            continue
+
+        if idx + 1 < len(items) and tok + estimate_tokens(items[idx + 1]) <= max_tokens + 45:
+            items[idx + 1] = f"{items[idx]}\n\n{items[idx + 1]}"
+            items.pop(idx)
+            continue
+
+        idx += 1
+
+    return items
+
+
+def split_section_into_windows(section_text: str, max_tokens: int = 350) -> List[str]:
+    """Split a section's Markdown text into <= `max_tokens` chunks (preserving code fences, tables & lead-ins)."""
+    paragraphs = _split_into_atomic_blocks(section_text)
+    chunks: List[str] = []
+    current_paragraphs: List[str] = []
+    current_tokens = 0
+
+    for paragraph in paragraphs:
+        p_tokens = estimate_tokens(paragraph)
+
+        if p_tokens > max_tokens:
+            lead_in_prefix = ""
+            lead_in_tokens = 0
+            if current_paragraphs:
+                joined_curr = "\n\n".join(current_paragraphs)
+                if current_tokens <= 90:
+                    lead_in_prefix = joined_curr
+                    lead_in_tokens = current_tokens
+                else:
+                    chunks.append(joined_curr)
+                current_paragraphs = []
+                current_tokens = 0
+
+            p_lines = paragraph.splitlines()
+            is_code_fence = (
+                len(p_lines) >= 2
+                and p_lines[0].strip().startswith("```")
+                and p_lines[-1].strip().startswith("```")
+            )
+
+            if is_code_fence:
+                open_fence = p_lines[0].strip()
+                inner_lines = p_lines[1:-1]
+                fence_overhead = 4
+                sub_chunks: List[str] = []
+                group: List[str] = []
+                active_budget = max(80, max_tokens - lead_in_tokens - fence_overhead)
+                g_tokens = 0
+
+                for ln in inner_lines:
+                    ln_tok = estimate_tokens(ln)
+                    if ln_tok > active_budget:
+                        if group:
+                            sub_chunks.append(f"{open_fence}\n" + "\n".join(group) + "\n```")
+                            group = []
+                            g_tokens = 0
+                            active_budget = max(80, max_tokens - fence_overhead)
+                        for piece in _split_oversized_prose_or_line(ln, active_budget):
+                            sub_chunks.append(f"{open_fence}\n{piece}\n```")
+                        continue
+
+                    if group and g_tokens + ln_tok > active_budget:
+                        sub_chunks.append(f"{open_fence}\n" + "\n".join(group) + "\n```")
+                        group = [ln]
+                        g_tokens = ln_tok
+                        active_budget = max(80, max_tokens - fence_overhead)
+                    else:
+                        group.append(ln)
+                        g_tokens += ln_tok
+
+                if group:
+                    sub_chunks.append(f"{open_fence}\n" + "\n".join(group) + "\n```")
+                if sub_chunks and lead_in_prefix:
+                    sub_chunks[0] = f"{lead_in_prefix}\n\n{sub_chunks[0]}"
+                chunks.extend(sub_chunks)
+                continue
+
+            if len(p_lines) > 2:
+                is_md_table = p_lines[0].startswith("| ") and p_lines[1].startswith("| ---")
+                table_header = p_lines[:2] if is_md_table else []
+                body_lines = p_lines[2:] if is_md_table else p_lines
+                header_tokens = estimate_tokens("\n".join(table_header))
+
+                sub_chunks = []
+                group = []
+                active_budget = max(100, max_tokens - lead_in_tokens)
+                g_tokens = header_tokens
+
+                for ln in body_lines:
+                    ln_tokens = estimate_tokens(ln)
+                    if header_tokens + ln_tokens > active_budget:
+                        if group:
+                            sub_chunks.append("\n".join(table_header + group))
+                            group = []
+                            g_tokens = header_tokens
+                            active_budget = max_tokens
+                        line_budget = max(80, active_budget - header_tokens)
+                        for piece in _split_oversized_prose_or_line(ln, line_budget):
+                            row_piece = f"| {piece} |" if (is_md_table and not piece.startswith("|")) else piece
+                            sub_chunks.append("\n".join(table_header + [row_piece]))
+                        active_budget = max_tokens
+                        continue
+
+                    if group and g_tokens + ln_tokens > active_budget:
+                        sub_chunks.append("\n".join(table_header + group))
+                        group = [ln]
+                        g_tokens = header_tokens + ln_tokens
+                        active_budget = max_tokens
+                    else:
+                        group.append(ln)
+                        g_tokens += ln_tokens
+
+                if group:
+                    sub_chunks.append("\n".join(table_header + group))
+                if sub_chunks and lead_in_prefix:
+                    sub_chunks[0] = f"{lead_in_prefix}\n\n{sub_chunks[0]}"
+                chunks.extend(sub_chunks)
+                continue
+
+            sub_chunks = _split_oversized_prose_or_line(
+                f"{lead_in_prefix}\n\n{paragraph}" if lead_in_prefix else paragraph,
+                max_tokens,
+            )
+            chunks.extend(sub_chunks)
+            continue
+
+        if current_paragraphs and current_tokens + p_tokens > max_tokens:
+            chunks.append("\n\n".join(current_paragraphs))
+            last_p = current_paragraphs[-1]
+            last_is_fence = last_p.lstrip().startswith("```")
+            if not last_is_fence and not last_p.lstrip().startswith("| ") and estimate_tokens(last_p) <= 100:
+                current_paragraphs = [last_p]
+                current_tokens = estimate_tokens(last_p)
+            else:
+                current_paragraphs = []
+                current_tokens = 0
+
+        current_paragraphs.append(paragraph)
+        current_tokens += p_tokens
+
+    if current_paragraphs:
+        chunks.append("\n\n".join(current_paragraphs))
+
+    cleaned_windows = [c.strip() for c in chunks if c.strip()]
+    return _coalesce_small_windows(cleaned_windows, max_tokens=max_tokens, min_tokens=35)
 
 
 @dataclass
@@ -107,7 +378,6 @@ class _TableBuilder:
         if not self.rows:
             return ""
 
-        # Case 1: Single-row 2-column MediaWiki GlossaryEntry / definition table -> compact bullet
         if len(self.rows) == 1 and len(self.rows[0]) == 2:
             left = self.rows[0][0][1].strip("* ")
             right = self.rows[0][1][1]
@@ -115,13 +385,11 @@ class _TableBuilder:
                 return f"\n- **{left}**: {right}\n"
             return f"\n{left or right}\n"
 
-        # Case 2: Single-column layout wrapper table -> unwrap cleanly as paragraphs
         max_cols = max(len(r) for r in self.rows)
         if max_cols <= 1:
             lines = [r[0][1] for r in self.rows if r and r[0][1]]
             return "\n\n" + "\n\n".join(lines) + "\n\n" if lines else ""
 
-        # Case 3: Multi-row 2-column key-value table with NO <th> headers -> clean bullet list
         has_any_th = any(is_h for r in self.rows for is_h, _ in r)
         if max_cols == 2 and not has_any_th and all(len(r) == 2 for r in self.rows):
             bullets = []
@@ -133,7 +401,6 @@ class _TableBuilder:
                     bullets.append(f"- {k_clean or v}")
             return "\n" + "\n".join(bullets) + "\n"
 
-        # Case 4: Standard multi-row data table -> ONE header row + ONE `| --- |` separator + data rows
         def _esc(cell: str) -> str:
             return cell.replace("|", "\\|").strip()
 
@@ -156,27 +423,27 @@ class _TableBuilder:
 
 
 class _MediaWikiHtmlToSectionsParser(HTMLParser):
-    """Stream-parse MediaWiki rendered HTML into hierarchical Markdown sections with exact `#anchor` IDs."""
+    """Stream-parse MediaWiki rendered HTML into hierarchical Markdown sections with `#anchor` IDs & heading URLs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.sections: List[HtmlSection] = []
-        self._heading_stack: List[Tuple[int, str, str]] = []  # [(level, text, anchor_id)]
+        self._heading_stack: List[Tuple[int, str, str]] = []
         self._cur_parts: List[str] = []
         self._cur_level: int = 1
         self._cur_breadcrumb: str = "Overview"
         self._cur_anchor: str = ""
 
-        # Depth trackers
         self._skip_stack: List[str] = []
         self._in_h1: bool = False
         self._in_heading_level: Optional[int] = None
         self._heading_parts: List[str] = []
         self._heading_anchor: str = ""
+        self._heading_urls: List[str] = []
         self._in_pre: bool = False
         self._pre_parts: List[str] = []
-        self._list_stack: List[Tuple[str, int]] = []  # [("ul"|"ol", counter)]
-        self._link_stack: List[Optional[str]] = []  # external href or None
+        self._list_stack: List[Tuple[str, int]] = []
+        self._link_stack: List[Optional[str]] = []
         self._link_text_parts: List[List[str]] = []
         self._table_stack: List[_TableBuilder] = []
 
@@ -252,11 +519,16 @@ class _MediaWikiHtmlToSectionsParser(HTMLParser):
             self._in_heading_level = int(lower[1])
             self._heading_parts = []
             self._heading_anchor = attr_map.get("id", "").strip()
+            self._heading_urls = []
             return
 
         if self._in_heading_level is not None:
             if not self._heading_anchor and attr_map.get("id"):
                 self._heading_anchor = attr_map["id"].strip()
+            if lower == "a":
+                href = attr_map.get("href", "").strip()
+                if _EXTERNAL_URL_RE.match(href) and href not in self._heading_urls:
+                    self._heading_urls.append(href)
             return
 
         if lower == "pre":
@@ -331,9 +603,11 @@ class _MediaWikiHtmlToSectionsParser(HTMLParser):
             level = self._in_heading_level
             heading_text = re.sub(r"\s+", " ", strip_invisible_chars("".join(self._heading_parts))).strip()
             anchor = self._heading_anchor or heading_text.replace(" ", "_")
+            heading_urls = list(self._heading_urls)
             self._in_heading_level = None
             self._heading_parts = []
             self._heading_anchor = ""
+            self._heading_urls = []
 
             if heading_text:
                 while self._heading_stack and self._heading_stack[-1][0] >= level:
@@ -342,6 +616,10 @@ class _MediaWikiHtmlToSectionsParser(HTMLParser):
                 self._cur_level = level
                 self._cur_breadcrumb = " > ".join(item[1] for item in self._heading_stack)
                 self._cur_anchor = anchor
+                # Preserve external links embedded directly inside headings (e.g. ServiceNow KB heading links)
+                if heading_urls:
+                    url_list = ", ".join(heading_urls)
+                    self._cur_parts.append(f"{heading_text} ({url_list})\n\n")
             return
 
         if lower == "pre" and self._in_pre:
@@ -440,7 +718,6 @@ def chunk_parsed_html_page(
     page_meta: Dict[str, Any],
     html_text: str,
     max_tokens: int = 450,
-    overlap_tokens: int = 50,
     min_merge_tokens: int = 90,
 ) -> List[Dict[str, Any]]:
     """Convert one parsed HTML page into ~450-token BigQuery chunk rows matching the 18-column schema."""
@@ -457,7 +734,6 @@ def chunk_parsed_html_page(
     if not sections:
         return []
 
-    # Merge tiny consecutive sub-sections under a reasonable ceiling without swallowing large sections
     merged_sections: List[HtmlSection] = []
     for sec in sections:
         if (
@@ -485,10 +761,7 @@ def chunk_parsed_html_page(
         header = _build_chunk_header(page_title, sec.breadcrumb, aliases, categories)
         header_tokens = estimate_tokens(header) + 4
         body_budget = max(120, max_tokens - header_tokens)
-        windows = _step3.split_section_into_windows(
-            sec.markdown_body,
-            max_tokens=body_budget,
-        )
+        windows = split_section_into_windows(sec.markdown_body, max_tokens=body_budget)
         section_uri = _build_section_uri(base_uri, sec.anchor_id)
 
         for win_num, window_text in enumerate(windows, start=1):
@@ -509,7 +782,7 @@ def chunk_parsed_html_page(
                     "page_id": page_id,
                     "page_title": page_title,
                     "section_title": sec.breadcrumb,
-                    "chunk_type": _step3.classify_chunk(clean_win),
+                    "chunk_type": classify_chunk(clean_win),
                     "categories": categories,
                     "referenced_templates": [],
                     "aliases": aliases,
@@ -528,13 +801,12 @@ def chunk_parsed_html_page(
 def build_html_chunks_dataset(
     parsed_dir: Path = DEFAULT_PARSED_DIR,
     max_tokens: int = 450,
-    overlap_tokens: int = 50,
 ) -> Dict[str, Any]:
     """Convert all crawled HTML pages in `parsed_dir` into `chunks_bq.jsonl` and `chunks-for-vertexai.jsonl`."""
     manifest_path = parsed_dir / "pages_manifest.json"
     pages_dir = parsed_dir / "pages"
     if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing parsed HTML manifest: {manifest_path} (run crawl_parse_html.py first)")
+        raise FileNotFoundError(f"Missing parsed HTML manifest: {manifest_path} (run 1_crawl_html.py first)")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     pages = manifest.get("pages", [])
@@ -562,7 +834,6 @@ def build_html_chunks_dataset(
                 page_meta=page_meta,
                 html_text=html_text,
                 max_tokens=max_tokens,
-                overlap_tokens=overlap_tokens,
             )
             if page_chunks:
                 pages_chunked += 1
@@ -592,18 +863,12 @@ def build_html_chunks_dataset(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Convert action=parse MediaWiki HTML files into clean ~450-token BigQuery Markdown chunks (Option 2)."
+        description="Stage 2 (Option 2): Convert action=parse HTML into ~450-token BigQuery Markdown chunks."
     )
     parser.add_argument("--parsed-dir", type=Path, default=DEFAULT_PARSED_DIR)
     parser.add_argument("--max-tokens", type=int, default=450, help="Target max tokens per chunk (default: 450).")
-    parser.add_argument("--overlap-tokens", type=int, default=50, help="Overlap tokens when splitting long sections.")
     args = parser.parse_args()
-
-    build_html_chunks_dataset(
-        parsed_dir=args.parsed_dir,
-        max_tokens=args.max_tokens,
-        overlap_tokens=args.overlap_tokens,
-    )
+    build_html_chunks_dataset(parsed_dir=args.parsed_dir, max_tokens=args.max_tokens)
 
 
 if __name__ == "__main__":

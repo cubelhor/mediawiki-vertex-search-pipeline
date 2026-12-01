@@ -1,4 +1,4 @@
-"""Unit tests for 6_evaluate_datastores.py (fully offline, synthetic fixtures only)."""
+"""Unit tests for 4_evaluate.py (fully offline, synthetic fixtures only)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-_eval = importlib.import_module("6_evaluate_datastores")
+_eval = importlib.import_module("4_evaluate")
 
 
 class EvaluateDatastoresTests(unittest.TestCase):

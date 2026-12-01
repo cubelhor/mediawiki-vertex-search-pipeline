@@ -1,4 +1,13 @@
-"""Upload Option 1 & Option 2 JSONLs to GCS, load BigQuery tables + Authorized Views, and import into Vertex AI Search."""
+"""Stage 3: Deploy Option 1 (Unstructured HTML in GCS + Vertex Layout Parser) & Option 2 (BigQuery Authorized View).
+
+3-Project Enterprise Architecture:
+  1. Ingestion (`ing-dev`):   Upload rendered `.html` + `metadata.jsonl` (Option 1) and `chunks_bq.jsonl` (Option 2) to GCS.
+  2. Data Domain (`data-dom`): Load Option 2 native BigQuery table (`aow_nov_26`), Authorized View (`wiki_vertex_authorized`),
+                               and optional materialized export table.
+  3. Consumer (`everyday-dev`): Create/update Vertex AI Search datastores:
+                               • `html_native`  -> `CONTENT_REQUIRED` + Layout Parser + 500-token chunker (`INCREMENTAL` default)
+                               • `html_chunked` -> `NO_CONTENT` structured BigQuery import (`FULL` default)
+"""
 
 from __future__ import annotations
 
@@ -14,12 +23,10 @@ from wiki_utils import (
     DEFAULT_BQ_PROJECT,
     DEFAULT_BQ_SOURCE_DATASET,
     DEFAULT_BQ_VIEW_DATASET,
-    DEFAULT_CHUNKED_DATASTORE_ID,
     DEFAULT_GCS_BUCKET,
     DEFAULT_GCS_PREFIX,
     DEFAULT_HTML_CHUNKED_DATASTORE_ID,
     DEFAULT_HTML_NATIVE_DATASTORE_ID,
-    DEFAULT_RAW_DATASTORE_ID,
     DEFAULT_SOURCE_PROJECT,
     DEFAULT_VERTEX_LOCATION,
     DEFAULT_VERTEX_PROJECT,
@@ -27,7 +34,7 @@ from wiki_utils import (
     get_logger,
 )
 
-logger = get_logger("5_vertex_import")
+logger = get_logger("3_deploy_gcp")
 ROOT = Path(__file__).resolve().parent
 
 _GCP_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,29}$")
@@ -36,23 +43,23 @@ _GCS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 
 
 @dataclass(frozen=True)
-class PipelineOptionSpec:
+class DeployOptionSpec:
     key: str
     label: str
-    local_bq_jsonl: Path
-    local_gcs_doc_jsonl: Path
-    gcs_bq_blob: str
-    gcs_doc_blob: str
-    bq_source_table: str
-    bq_authorized_view: str
-    bq_export_table: str
     datastore_id: str
     datastore_display_name: str
-    is_unstructured_html: bool = False
+    is_unstructured_html: bool
+    local_manifest_or_bq_jsonl: Path
+    gcs_manifest_or_bq_blob: str
+    # Option 1 (Unstructured HTML) fields
     local_html_pages_dir: Optional[Path] = None
-    local_incremental_doc_jsonl: Optional[Path] = None
+    local_incremental_manifest: Optional[Path] = None
     gcs_html_pages_prefix: str = ""
-    gcs_incremental_doc_blob: str = ""
+    gcs_incremental_manifest_blob: str = ""
+    # Option 2 (BigQuery Authorized View) fields
+    bq_source_table: str = ""
+    bq_authorized_view: str = ""
+    bq_export_table: str = ""
 
 
 def validate_gcp_project_id(project_id: str) -> str:
@@ -75,73 +82,39 @@ def validate_gcs_bucket(bucket_name: str) -> str:
 
 
 def build_option_specs(
-    gcs_prefix: str,
-    raw_datastore_id: str,
-    chunked_datastore_id: str,
+    gcs_prefix: str = DEFAULT_GCS_PREFIX,
     html_native_datastore_id: str = DEFAULT_HTML_NATIVE_DATASTORE_ID,
     html_chunked_datastore_id: str = DEFAULT_HTML_CHUNKED_DATASTORE_ID,
     parsed_html_dir: Optional[Path] = None,
-) -> List[PipelineOptionSpec]:
+) -> List[DeployOptionSpec]:
     prefix = gcs_prefix.strip("/")
     prefix_part = f"{prefix}/" if prefix else ""
     html_root = parsed_html_dir or (ROOT / "wikimedia-data" / "parsed_html")
     return [
-        PipelineOptionSpec(
-            key="raw",
-            label="Option 1 (Raw Wikitext + Templates + Categories)",
-            local_bq_jsonl=ROOT / "wikimedia-data" / "jsonl-for-vertex" / "rawapi" / "raw_with_templates_bq.jsonl",
-            local_gcs_doc_jsonl=ROOT / "wikimedia-data" / "jsonl-for-vertex" / "rawapi" / "rawapi-for-vertexai.jsonl",
-            gcs_bq_blob=f"{prefix_part}option1_raw/raw_with_templates_bq.jsonl",
-            gcs_doc_blob=f"{prefix_part}option1_raw/rawapi-for-vertexai.jsonl",
-            bq_source_table="wiki_option1_raw_templates",
-            bq_authorized_view="v_wiki_option1_raw_templates",
-            bq_export_table="t_wiki_option1_raw_templates_export",
-            datastore_id=raw_datastore_id,
-            datastore_display_name="Airbus Wiki - Option 1 (Raw + Templates)",
-        ),
-        PipelineOptionSpec(
-            key="chunked",
-            label="Option 2 (Manual Clean + Template Expansion + Manual Chunks)",
-            local_bq_jsonl=ROOT / "wikimedia-data" / "jsonl-for-vertex" / "chunks" / "chunks_bq.jsonl",
-            local_gcs_doc_jsonl=ROOT / "wikimedia-data" / "jsonl-for-vertex" / "chunks" / "chunks-for-vertexai.jsonl",
-            gcs_bq_blob=f"{prefix_part}option2_chunked/chunks_bq.jsonl",
-            gcs_doc_blob=f"{prefix_part}option2_chunked/chunks-for-vertexai.jsonl",
-            bq_source_table="wiki_option2_manual_chunks",
-            bq_authorized_view="v_wiki_option2_manual_chunks",
-            bq_export_table="t_wiki_option2_manual_chunks_export",
-            datastore_id=chunked_datastore_id,
-            datastore_display_name="Airbus Wiki - Option 2 (Manual Chunks)",
-        ),
-        PipelineOptionSpec(
+        DeployOptionSpec(
             key="html_native",
-            label="Option 1 HTML (action=parse Rendered HTML + Vertex Layout Parser & Auto-Chunker via GCS)",
-            local_bq_jsonl=html_root / "metadata.jsonl",
-            local_gcs_doc_jsonl=html_root / "metadata.jsonl",
-            gcs_bq_blob=f"{prefix_part}option1_html/metadata.jsonl",
-            gcs_doc_blob=f"{prefix_part}option1_html/metadata.jsonl",
-            bq_source_table="",
-            bq_authorized_view="",
-            bq_export_table="",
+            label="Option 1 HTML (GCS Unstructured + Vertex Layout Parser & 500-token Auto-Chunker)",
             datastore_id=html_native_datastore_id,
             datastore_display_name="Airbus Wiki - Option 1 HTML (Vertex Layout Parser)",
             is_unstructured_html=True,
+            local_manifest_or_bq_jsonl=html_root / "metadata.jsonl",
+            gcs_manifest_or_bq_blob=f"{prefix_part}option1_html/metadata.jsonl",
             local_html_pages_dir=html_root / "pages",
-            local_incremental_doc_jsonl=html_root / "metadata_incremental.jsonl",
+            local_incremental_manifest=html_root / "metadata_incremental.jsonl",
             gcs_html_pages_prefix=f"{prefix_part}option1_html/pages",
-            gcs_incremental_doc_blob=f"{prefix_part}option1_html/metadata_incremental.jsonl",
+            gcs_incremental_manifest_blob=f"{prefix_part}option1_html/metadata_incremental.jsonl",
         ),
-        PipelineOptionSpec(
+        DeployOptionSpec(
             key="html_chunked",
-            label="Option 2 HTML (action=parse HTML -> Clean Markdown Manual Chunks via BigQuery)",
-            local_bq_jsonl=html_root / "chunks_bq.jsonl",
-            local_gcs_doc_jsonl=html_root / "chunks-for-vertexai.jsonl",
-            gcs_bq_blob=f"{prefix_part}option2_html_chunked/chunks_bq.jsonl",
-            gcs_doc_blob=f"{prefix_part}option2_html_chunked/chunks-for-vertexai.jsonl",
+            label="Option 2 HTML (Clean Markdown Manual Chunks via BigQuery Authorized View)",
+            datastore_id=html_chunked_datastore_id,
+            datastore_display_name="Airbus Wiki - Option 2 HTML (Manual Chunks)",
+            is_unstructured_html=False,
+            local_manifest_or_bq_jsonl=html_root / "chunks_bq.jsonl",
+            gcs_manifest_or_bq_blob=f"{prefix_part}option2_html_chunked/chunks_bq.jsonl",
             bq_source_table="wiki_option2_html_chunks",
             bq_authorized_view="v_wiki_option2_html_chunks",
             bq_export_table="t_wiki_option2_html_chunks_export",
-            datastore_id=html_chunked_datastore_id,
-            datastore_display_name="Airbus Wiki - Option 2 HTML (Manual Chunks)",
         ),
     ]
 
@@ -185,12 +158,10 @@ def build_authorized_view_sql(project_id: str, source_dataset: str, source_table
     )
 
 
-def upload_option_files_to_gcs(
+def upload_to_gcs(
     source_project: str,
     bucket_name: str,
-    specs: Sequence[PipelineOptionSpec],
-    import_source: str = "bq",
-    upload_all_variants: bool = False,
+    specs: Sequence[DeployOptionSpec],
     dry_run: bool = False,
     upload_workers: int = 8,
 ) -> None:
@@ -202,17 +173,17 @@ def upload_option_files_to_gcs(
             pages_dir = spec.local_html_pages_dir
             if pages_dir is None or not pages_dir.is_dir():
                 raise FileNotFoundError(f"Missing parsed HTML pages directory: {pages_dir}")
-            if not spec.local_gcs_doc_jsonl.is_file():
-                raise FileNotFoundError(f"Missing Option 1 HTML metadata JSONL: {spec.local_gcs_doc_jsonl}")
+            if not spec.local_manifest_or_bq_jsonl.is_file():
+                raise FileNotFoundError(f"Missing Option 1 HTML metadata JSONL: {spec.local_manifest_or_bq_jsonl}")
 
             html_files = sorted(pages_dir.glob("*.html"))
-            manifest_targets = [(spec.local_gcs_doc_jsonl, spec.gcs_doc_blob)]
+            manifest_targets = [(spec.local_manifest_or_bq_jsonl, spec.gcs_manifest_or_bq_blob)]
             if (
-                spec.local_incremental_doc_jsonl
-                and spec.local_incremental_doc_jsonl.is_file()
-                and spec.gcs_incremental_doc_blob
+                spec.local_incremental_manifest
+                and spec.local_incremental_manifest.is_file()
+                and spec.gcs_incremental_manifest_blob
             ):
-                manifest_targets.append((spec.local_incremental_doc_jsonl, spec.gcs_incremental_doc_blob))
+                manifest_targets.append((spec.local_incremental_manifest, spec.gcs_incremental_manifest_blob))
 
             if dry_run:
                 logger.info(
@@ -231,53 +202,50 @@ def upload_option_files_to_gcs(
             safe_workers = max(1, min(int(upload_workers), 16))
             pages_prefix = spec.gcs_html_pages_prefix.strip("/")
 
-            def _upload_one_html(local_html: Path) -> None:
-                blob = bucket.blob(f"{pages_prefix}/{local_html.name}")
-                blob.upload_from_filename(str(local_html), content_type="text/html; charset=utf-8")
+            def _upload_one(local_html: Path) -> None:
+                bucket.blob(f"{pages_prefix}/{local_html.name}").upload_from_filename(
+                    str(local_html), content_type="text/html; charset=utf-8"
+                )
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as pool:
-                list(pool.map(_upload_one_html, html_files))
+                list(pool.map(_upload_one, html_files))
 
             for local_manifest, blob_name in manifest_targets:
                 bucket.blob(blob_name).upload_from_filename(
                     str(local_manifest), content_type="application/jsonl; charset=utf-8"
                 )
                 logger.info("Uploaded %s -> gs://%s/%s", local_manifest.name, bucket_clean, blob_name)
+            logger.info("Uploaded %d HTML page(s) -> gs://%s/%s/", len(html_files), bucket_clean, pages_prefix)
+            continue
+
+        if not spec.local_manifest_or_bq_jsonl.is_file():
+            raise FileNotFoundError(f"Missing Option 2 chunks JSONL: {spec.local_manifest_or_bq_jsonl}")
+        gcs_uri = f"gs://{bucket_clean}/{spec.gcs_manifest_or_bq_blob}"
+        if dry_run:
             logger.info(
-                "Uploaded %d HTML page(s) -> gs://%s/%s/",
-                len(html_files),
-                bucket_clean,
-                pages_prefix,
+                "[DRY-RUN] Would upload %s (%d bytes) -> %s",
+                spec.local_manifest_or_bq_jsonl,
+                spec.local_manifest_or_bq_jsonl.stat().st_size,
+                gcs_uri,
             )
             continue
 
-        targets = [(spec.local_bq_jsonl, spec.gcs_bq_blob)]
-        if import_source == "gcs" or upload_all_variants:
-            targets.append((spec.local_gcs_doc_jsonl, spec.gcs_doc_blob))
+        from google.cloud import storage
 
-        for local_path, blob_name in targets:
-            if not local_path.exists():
-                raise FileNotFoundError(f"Missing local export file: {local_path}")
-            gcs_uri = f"gs://{bucket_clean}/{blob_name}"
-            if dry_run:
-                logger.info("[DRY-RUN] Would upload %s (%d bytes) -> %s", local_path, local_path.stat().st_size, gcs_uri)
-                continue
-
-            from google.cloud import storage
-
-            client = storage.Client(project=proj)
-            blob = client.bucket(bucket_clean).blob(blob_name)
-            blob.upload_from_filename(str(local_path), content_type="application/jsonl; charset=utf-8")
-            logger.info("Uploaded %s -> %s", local_path.name, gcs_uri)
+        client = storage.Client(project=proj)
+        client.bucket(bucket_clean).blob(spec.gcs_manifest_or_bq_blob).upload_from_filename(
+            str(spec.local_manifest_or_bq_jsonl), content_type="application/jsonl; charset=utf-8"
+        )
+        logger.info("Uploaded %s -> %s", spec.local_manifest_or_bq_jsonl.name, gcs_uri)
 
 
-def setup_bigquery_tables_and_authorized_views(
+def setup_bigquery_authorized_views(
     bq_project: str,
     bucket_name: str,
     bq_location: str,
     source_dataset_id: str,
     view_dataset_id: str,
-    specs: Sequence[PipelineOptionSpec],
+    specs: Sequence[DeployOptionSpec],
     materialize_export_table: bool = False,
     dry_run: bool = False,
 ) -> None:
@@ -288,15 +256,13 @@ def setup_bigquery_tables_and_authorized_views(
 
     for spec in specs:
         if spec.is_unstructured_html:
-            logger.info(
-                "Skipping BigQuery setup for %s (unstructured GCS CONTENT_REQUIRED datastore).",
-                spec.key,
-            )
+            logger.info("Skipping BigQuery setup for `%s` (unstructured GCS datastore).", spec.key)
             continue
+
         src_tbl = validate_bq_identifier(spec.bq_source_table)
         view_name = validate_bq_identifier(spec.bq_authorized_view)
         exp_tbl = validate_bq_identifier(spec.bq_export_table)
-        gcs_bq_uri = f"gs://{bucket_clean}/{spec.gcs_bq_blob}"
+        gcs_bq_uri = f"gs://{bucket_clean}/{spec.gcs_manifest_or_bq_blob}"
         view_sql = build_authorized_view_sql(proj, src_ds_name, src_tbl)
 
         if dry_run:
@@ -311,8 +277,6 @@ def setup_bigquery_tables_and_authorized_views(
         from google.cloud import bigquery
 
         bq = bigquery.Client(project=proj, location=bq_location)
-
-        # 1. Ensure both datasets exist (only call create_dataset on HTTP 404 NotFound!)
         for ds_id in (src_ds_name, view_ds_name):
             ds_full = f"{proj}.{ds_id}"
             try:
@@ -323,19 +287,16 @@ def setup_bigquery_tables_and_authorized_views(
                 bq.create_dataset(ds_obj, exists_ok=True)
                 logger.info("Created BigQuery dataset `%s` (%s)", ds_full, bq_location)
 
-        # 2. Load GCS JSONL into a NATIVE BigQuery table (NOT an External Table!)
         src_table_ref = f"{proj}.{src_ds_name}.{src_tbl}"
         load_config = bigquery.LoadJobConfig(
             schema=get_bq_schema_fields(),
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         )
-        load_job = bq.load_table_from_uri(gcs_bq_uri, src_table_ref, job_config=load_config)
-        load_job.result()
-        loaded_table = bq.get_table(src_table_ref)
-        logger.info("Loaded %d rows into native table `%s`", loaded_table.num_rows, src_table_ref)
+        bq.load_table_from_uri(gcs_bq_uri, src_table_ref, job_config=load_config).result()
+        loaded = bq.get_table(src_table_ref)
+        logger.info("Loaded %d rows into native table `%s`", loaded.num_rows, src_table_ref)
 
-        # 3. Create or update the View in-place (only call create_table on HTTP 404 NotFound!)
         view_ref_str = f"{proj}.{view_ds_name}.{view_name}"
         try:
             existing_view = bq.get_table(view_ref_str)
@@ -348,22 +309,18 @@ def setup_bigquery_tables_and_authorized_views(
             created_view = bq.create_table(view_obj)
             logger.info("Created view `%s`", view_ref_str)
 
-        # 4. Authorize the View against the restricted source dataset (only needed when datasets differ)
         if src_ds_name != view_ds_name:
             source_dataset = bq.get_dataset(f"{proj}.{src_ds_name}")
             access_entries = list(source_dataset.access_entries)
             auth_entry = bigquery.AccessEntry(
-                role=None,
-                entity_type="view",
-                entity_id=created_view.reference.to_api_repr(),
+                role=None, entity_type="view", entity_id=created_view.reference.to_api_repr()
             )
             if auth_entry not in access_entries:
                 access_entries.append(auth_entry)
                 source_dataset.access_entries = access_entries
                 bq.update_dataset(source_dataset, ["access_entries"])
-                logger.info("Authorized view `%s` on source dataset `%s.%s`", view_ref_str, proj, src_ds_name)
+                logger.info("Authorized view `%s` on `%s.%s`", view_ref_str, proj, src_ds_name)
 
-        # 5. Optional materialized physical table in shared dataset
         if materialize_export_table:
             exp_ref_str = f"{proj}.{view_ds_name}.{exp_tbl}"
             ctas_sql = (
@@ -387,7 +344,7 @@ def build_unstructured_html_datastore_config(
     chunk_size: int = 500,
     include_ancestor_headings: bool = True,
 ):
-    """Build a Discovery Engine `DataStore` proto for Unstructured HTML (`CONTENT_REQUIRED` + Layout Parser + Auto-Chunking)."""
+    """Build Discovery Engine `DataStore` proto for Unstructured HTML (`CONTENT_REQUIRED` + Layout Parser + Auto-Chunker)."""
     from google.cloud import discoveryengine_v1 as v1
 
     bounded_chunk_size = max(100, min(int(chunk_size), 500))
@@ -437,9 +394,7 @@ def ensure_datastore(
 
     if is_unstructured_html:
         datastore = build_unstructured_html_datastore_config(
-            display_name=display_name,
-            chunk_size=chunk_size,
-            include_ancestor_headings=True,
+            display_name=display_name, chunk_size=chunk_size, include_ancestor_headings=True
         )
     else:
         datastore = v1.DataStore(
@@ -448,12 +403,9 @@ def ensure_datastore(
             solution_types=[v1.SolutionType.SOLUTION_TYPE_SEARCH],
         )
 
-    request = v1.CreateDataStoreRequest(
-        parent=parent,
-        data_store_id=datastore_id,
-        data_store=datastore,
+    operation = client.create_data_store(
+        request=v1.CreateDataStoreRequest(parent=parent, data_store_id=datastore_id, data_store=datastore)
     )
-    operation = client.create_data_store(request=request)
     result = operation.result(timeout=600)
     logger.info("Created datastore: %s (unstructured_html=%s)", result.name, is_unstructured_html)
     return result.name
@@ -465,12 +417,13 @@ def import_into_vertex_datastores(
     view_dataset_id: str,
     vertex_project: str,
     vertex_location: str,
-    specs: Sequence[PipelineOptionSpec],
-    import_source: str = "bq",
+    specs: Sequence[DeployOptionSpec],
     use_materialized_table: bool = False,
     reconciliation_mode: str = "auto",
     use_incremental_manifest: bool = False,
     html_chunk_size: int = 500,
+    import_timeout_seconds: int = 3600,
+    no_wait: bool = False,
     dry_run: bool = False,
 ) -> None:
     src_proj = validate_gcp_project_id(bq_project)
@@ -481,33 +434,33 @@ def import_into_vertex_datastores(
     for spec in specs:
         effective_mode = reconciliation_mode.lower()
         if effective_mode == "auto":
-            # Default to INCREMENTAL on Layout Parser HTML datastores to prevent daily full re-parse fees!
             effective_mode = "incremental" if spec.is_unstructured_html else "full"
 
         if spec.is_unstructured_html:
             if (
                 use_incremental_manifest
                 and effective_mode == "incremental"
-                and spec.local_incremental_doc_jsonl
-                and spec.local_incremental_doc_jsonl.is_file()
-                and spec.gcs_incremental_doc_blob
+                and spec.local_incremental_manifest
+                and spec.local_incremental_manifest.is_file()
+                and spec.gcs_incremental_manifest_blob
             ):
-                if spec.local_incremental_doc_jsonl.stat().st_size == 0:
+                if spec.local_incremental_manifest.stat().st_size == 0:
                     logger.info(
                         "0 changed HTML documents in %s; skipping Vertex Layout Parser import for %s.",
-                        spec.local_incremental_doc_jsonl.name,
+                        spec.local_incremental_manifest.name,
                         spec.datastore_id,
                     )
                     continue
-                manifest_blob = spec.gcs_incremental_doc_blob
+                manifest_blob = spec.gcs_incremental_manifest_blob
             else:
-                manifest_blob = spec.gcs_doc_blob
+                manifest_blob = spec.gcs_manifest_or_bq_blob
+
             gcs_doc_uri = f"gs://{bucket_clean}/{manifest_blob}"
             if dry_run:
-                logger.info("[DRY-RUN] Vertex AI Search Unstructured HTML import for %s:", spec.label)
+                logger.info("[DRY-RUN] Vertex Unstructured HTML import for %s:", spec.label)
                 logger.info(
-                    "  Target datastore: projects/%s/locations/%s/collections/default_collection/dataStores/%s "
-                    "(CONTENT_REQUIRED + LayoutParser + LayoutBasedChunkingConfig(chunk_size=%d, include_ancestor_headings=True))",
+                    "  Target: projects/%s/locations/%s/collections/default_collection/dataStores/%s "
+                    "(CONTENT_REQUIRED + LayoutParser + chunk_size=%d)",
                     dst_proj,
                     vertex_location,
                     spec.datastore_id,
@@ -532,54 +485,44 @@ def import_into_vertex_datastores(
             )
             doc_client = v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
             branch_parent = doc_client.branch_path(
-                project=dst_proj,
-                location=vertex_location,
-                data_store=spec.datastore_id,
-                branch="0",
+                project=dst_proj, location=vertex_location, data_store=spec.datastore_id, branch="0"
             )
             rec_enum = (
                 v1.ImportDocumentsRequest.ReconciliationMode.INCREMENTAL
                 if effective_mode == "incremental"
                 else v1.ImportDocumentsRequest.ReconciliationMode.FULL
             )
-            req = v1.ImportDocumentsRequest(
-                parent=branch_parent,
-                gcs_source=v1.GcsSource(input_uris=[gcs_doc_uri], data_schema="document"),
-                reconciliation_mode=rec_enum,
+            operation = doc_client.import_documents(
+                request=v1.ImportDocumentsRequest(
+                    parent=branch_parent,
+                    gcs_source=v1.GcsSource(input_uris=[gcs_doc_uri], data_schema="document"),
+                    reconciliation_mode=rec_enum,
+                )
             )
-            operation = doc_client.import_documents(request=req)
-            logger.info("Started Vertex HTML import operation for %s: %s", spec.datastore_id, operation.operation.name)
-            result = operation.result(timeout=1800)
-            logger.info("Completed Vertex HTML import for %s: %s", spec.datastore_id, result)
+            logger.info("Started Vertex HTML import for %s: %s", spec.datastore_id, operation.operation.name)
+            if not no_wait:
+                result = operation.result(timeout=import_timeout_seconds)
+                logger.info("Completed Vertex HTML import for %s: %s", spec.datastore_id, result)
             continue
 
         bq_target_obj = validate_bq_identifier(
             spec.bq_export_table if use_materialized_table else spec.bq_authorized_view
         )
-        gcs_doc_uri = f"gs://{bucket_clean}/{spec.gcs_doc_blob}"
-
         if dry_run:
-            logger.info("[DRY-RUN] Vertex AI Search import for %s:", spec.label)
+            logger.info("[DRY-RUN] Vertex BigQuery import for %s:", spec.label)
             logger.info(
-                "  Target datastore: projects/%s/locations/%s/collections/default_collection/dataStores/%s",
+                "  Target: projects/%s/locations/%s/collections/default_collection/dataStores/%s",
                 dst_proj,
                 vertex_location,
                 spec.datastore_id,
             )
-            if import_source == "bq":
-                logger.info(
-                    "  Source: BigQuerySource(project_id=%r, dataset_id=%r, table_id=%r, data_schema='custom'), id_field='id', mode=%s",
-                    src_proj,
-                    view_ds_name,
-                    bq_target_obj,
-                    effective_mode.upper(),
-                )
-            else:
-                logger.info(
-                    "  Source: GcsSource(input_uris=[%r], data_schema='document'), mode=%s",
-                    gcs_doc_uri,
-                    effective_mode.upper(),
-                )
+            logger.info(
+                "  Source: BigQuerySource(project_id=%r, dataset_id=%r, table_id=%r, data_schema='custom'), mode=%s",
+                src_proj,
+                view_ds_name,
+                bq_target_obj,
+                effective_mode.upper(),
+            )
             continue
 
         from google.cloud import discoveryengine_v1 as v1
@@ -593,19 +536,15 @@ def import_into_vertex_datastores(
         )
         doc_client = v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
         branch_parent = doc_client.branch_path(
-            project=dst_proj,
-            location=vertex_location,
-            data_store=spec.datastore_id,
-            branch="0",
+            project=dst_proj, location=vertex_location, data_store=spec.datastore_id, branch="0"
         )
         rec_enum = (
             v1.ImportDocumentsRequest.ReconciliationMode.INCREMENTAL
             if effective_mode == "incremental"
             else v1.ImportDocumentsRequest.ReconciliationMode.FULL
         )
-
-        if import_source == "bq":
-            req = v1.ImportDocumentsRequest(
+        operation = doc_client.import_documents(
+            request=v1.ImportDocumentsRequest(
                 parent=branch_parent,
                 bigquery_source=v1.BigQuerySource(
                     project_id=src_proj,
@@ -617,109 +556,31 @@ def import_into_vertex_datastores(
                 auto_generate_ids=False,
                 reconciliation_mode=rec_enum,
             )
-        else:
-            req = v1.ImportDocumentsRequest(
-                parent=branch_parent,
-                gcs_source=v1.GcsSource(input_uris=[gcs_doc_uri], data_schema="document"),
-                reconciliation_mode=rec_enum,
-            )
-
-        operation = doc_client.import_documents(request=req)
-        logger.info("Started Vertex import operation for %s: %s", spec.datastore_id, operation.operation.name)
-        result = operation.result(timeout=1800)
-        logger.info("Completed Vertex import for %s: %s", spec.datastore_id, result)
-
-
-def print_cross_project_iam_hint(
-    bq_project: str,
-    view_dataset_id: str,
-    target_vertex_project_number: str,
-    gcs_bucket: str = DEFAULT_GCS_BUCKET,
-    include_gcs_hint: bool = False,
-) -> None:
-    proj_num = target_vertex_project_number or "<TARGET_VERTEX_PROJECT_NUMBER>"
-    sa = f"service-{proj_num}@gcp-sa-discoveryengine.iam.gserviceaccount.com"
-    logger.info(
-        "Cross-Project IAM Checklist (Discovery Engine SA `%s`): "
-        "(1) `roles/bigquery.dataViewer` on `%s.%s`, (2) `roles/bigquery.jobUser` + `roles/bigquery.readSessionUser` on `%s`.",
-        sa,
-        bq_project,
-        view_dataset_id,
-        bq_project,
-    )
-    if include_gcs_hint:
-        logger.info(
-            "Cross-Project GCS IAM Checklist (for Option 1 Unstructured HTML): "
-            "grant `roles/storage.objectViewer` on `gs://%s` to `%s`.",
-            gcs_bucket,
-            sa,
         )
+        logger.info("Started Vertex BigQuery import for %s: %s", spec.datastore_id, operation.operation.name)
+        if not no_wait:
+            result = operation.result(timeout=import_timeout_seconds)
+            logger.info("Completed Vertex BigQuery import for %s: %s", spec.datastore_id, result)
 
 
 def add_common_cloud_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Attach shared GCS / BigQuery / Vertex AI Search flags (used by both `5_vertex_import_jsonl.py` and `run_pipeline.py`)."""
-    parser.add_argument(
-        "--import-source",
-        choices=["bq", "gcs"],
-        default="bq",
-        help="Source for Vertex AI Search datastore import (`bq` or `gcs`).",
-    )
-    parser.add_argument(
-        "--upload-all-variants",
-        action="store_true",
-        help="Upload both BigQuery (`*_bq.jsonl`) and Vertex GCS (`*-for-vertexai.jsonl`) files even when `--import-source bq`.",
-    )
-    parser.add_argument(
-        "--source-project",
-        default=DEFAULT_SOURCE_PROJECT,
-        help="GCP project hosting Cloud Run Job and GCS staging bucket (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--bq-project",
-        default=DEFAULT_BQ_PROJECT,
-        help="GCP project hosting BigQuery base tables and Authorized Views (default: %(default)s).",
-    )
-    parser.add_argument("--gcs-bucket", default=DEFAULT_GCS_BUCKET, help="GCS bucket name (default: %(default)s).")
-    parser.add_argument("--gcs-prefix", default=DEFAULT_GCS_PREFIX, help="Optional GCS object prefix (default: '%(default)s').")
-    parser.add_argument("--bq-location", default=DEFAULT_BQ_LOCATION, help="BigQuery dataset location (default: %(default)s).")
-    parser.add_argument(
-        "--bq-source-dataset",
-        default=DEFAULT_BQ_SOURCE_DATASET,
-        help="Restricted BigQuery dataset in bq-project for native tables (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--bq-view-dataset",
-        default=DEFAULT_BQ_VIEW_DATASET,
-        help="Authorized View & export dataset in bq-project shared with Vertex AI Search (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--vertex-project",
-        default=DEFAULT_VERTEX_PROJECT,
-        help="Target GCP project hosting Vertex AI Search datastores (default: %(default)s).",
-    )
+    parser.add_argument("--source-project", default=DEFAULT_SOURCE_PROJECT)
+    parser.add_argument("--bq-project", default=DEFAULT_BQ_PROJECT)
+    parser.add_argument("--gcs-bucket", default=DEFAULT_GCS_BUCKET)
+    parser.add_argument("--gcs-prefix", default=DEFAULT_GCS_PREFIX)
+    parser.add_argument("--bq-location", default=DEFAULT_BQ_LOCATION)
+    parser.add_argument("--bq-source-dataset", default=DEFAULT_BQ_SOURCE_DATASET)
+    parser.add_argument("--bq-view-dataset", default=DEFAULT_BQ_VIEW_DATASET)
+    parser.add_argument("--vertex-project", default=DEFAULT_VERTEX_PROJECT)
     parser.add_argument("--vertex-project-number", default=DEFAULT_VERTEX_PROJECT_NUMBER)
-    parser.add_argument("--vertex-location", default=DEFAULT_VERTEX_LOCATION, help="Vertex AI Search location (default: %(default)s).")
-    parser.add_argument("--raw-datastore-id", default=DEFAULT_RAW_DATASTORE_ID)
-    parser.add_argument("--chunked-datastore-id", default=DEFAULT_CHUNKED_DATASTORE_ID)
+    parser.add_argument("--vertex-location", default=DEFAULT_VERTEX_LOCATION)
     parser.add_argument("--html-native-datastore-id", default=DEFAULT_HTML_NATIVE_DATASTORE_ID)
     parser.add_argument("--html-chunked-datastore-id", default=DEFAULT_HTML_CHUNKED_DATASTORE_ID)
-    parser.add_argument(
-        "--reconciliation-mode",
-        choices=["auto", "incremental", "full"],
-        default="auto",
-        help="Vertex import reconciliation mode (`auto` = INCREMENTAL for html_native Layout Parser, FULL for BQ tables).",
-    )
-    parser.add_argument(
-        "--use-incremental-manifest",
-        action="store_true",
-        help="For `html_native` incremental imports, use `metadata_incremental.jsonl` (only changed pages) when non-empty.",
-    )
-    parser.add_argument(
-        "--html-chunk-size",
-        type=int,
-        default=500,
-        help="Target token chunk size (100..500) for Vertex LayoutBasedChunkingConfig on `html_native` (default: 500).",
-    )
+    parser.add_argument("--reconciliation-mode", choices=["auto", "incremental", "full"], default="auto")
+    parser.add_argument("--use-incremental-manifest", action="store_true")
+    parser.add_argument("--html-chunk-size", type=int, default=500)
+    parser.add_argument("--import-timeout", type=int, default=3600, help="Seconds to wait per Vertex import (default: 3600).")
+    parser.add_argument("--no-wait", action="store_true", help="Submit Vertex imports without blocking until completion.")
 
 
 def run_cloud_deployment(
@@ -735,58 +596,38 @@ def run_cloud_deployment(
     vertex_project: str = DEFAULT_VERTEX_PROJECT,
     vertex_project_number: str = DEFAULT_VERTEX_PROJECT_NUMBER,
     vertex_location: str = DEFAULT_VERTEX_LOCATION,
-    raw_datastore_id: str = DEFAULT_RAW_DATASTORE_ID,
-    chunked_datastore_id: str = DEFAULT_CHUNKED_DATASTORE_ID,
     html_native_datastore_id: str = DEFAULT_HTML_NATIVE_DATASTORE_ID,
     html_chunked_datastore_id: str = DEFAULT_HTML_CHUNKED_DATASTORE_ID,
     parsed_html_dir: Optional[Path] = None,
-    import_source: str = "bq",
     materialize_export_table: bool = False,
-    upload_all_variants: bool = False,
     reconciliation_mode: str = "auto",
     use_incremental_manifest: bool = False,
     html_chunk_size: int = 500,
+    import_timeout_seconds: int = 3600,
+    no_wait: bool = False,
     dry_run: bool = False,
 ) -> None:
-    """Execute GCS upload (ing-dev), BigQuery tables + Authorized Views (data-dom), and Vertex imports (everyday-dev)."""
     all_specs = build_option_specs(
         gcs_prefix=gcs_prefix,
-        raw_datastore_id=raw_datastore_id,
-        chunked_datastore_id=chunked_datastore_id,
         html_native_datastore_id=html_native_datastore_id,
         html_chunked_datastore_id=html_chunked_datastore_id,
         parsed_html_dir=parsed_html_dir,
     )
-    selected_specs = [s for s in all_specs if s.key in set(options)]
-    has_html_native = any(s.is_unstructured_html for s in selected_specs)
+    selected = [s for s in all_specs if s.key in set(options)]
 
     if "upload-gcs" in steps:
-        upload_option_files_to_gcs(
-            source_project=source_project,
-            bucket_name=gcs_bucket,
-            specs=selected_specs,
-            import_source=import_source,
-            upload_all_variants=upload_all_variants,
-            dry_run=dry_run,
-        )
+        upload_to_gcs(source_project=source_project, bucket_name=gcs_bucket, specs=selected, dry_run=dry_run)
 
     if "setup-bq" in steps:
-        setup_bigquery_tables_and_authorized_views(
+        setup_bigquery_authorized_views(
             bq_project=bq_project,
             bucket_name=gcs_bucket,
             bq_location=bq_location,
             source_dataset_id=bq_source_dataset,
             view_dataset_id=bq_view_dataset,
-            specs=selected_specs,
+            specs=selected,
             materialize_export_table=materialize_export_table,
             dry_run=dry_run,
-        )
-        print_cross_project_iam_hint(
-            bq_project=bq_project,
-            view_dataset_id=bq_view_dataset,
-            target_vertex_project_number=vertex_project_number,
-            gcs_bucket=gcs_bucket,
-            include_gcs_hint=has_html_native,
         )
 
     if "import-vertex" in steps:
@@ -796,46 +637,24 @@ def run_cloud_deployment(
             view_dataset_id=bq_view_dataset,
             vertex_project=vertex_project,
             vertex_location=vertex_location,
-            specs=selected_specs,
-            import_source=import_source,
+            specs=selected,
             use_materialized_table=materialize_export_table,
             reconciliation_mode=reconciliation_mode,
             use_incremental_manifest=use_incremental_manifest,
             html_chunk_size=html_chunk_size,
+            import_timeout_seconds=import_timeout_seconds,
+            no_wait=no_wait,
             dry_run=dry_run,
         )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Upload Option 1 & Option 2 datasets to GCS, build BigQuery Authorized Views, and import into Vertex Search."
-    )
-    parser.add_argument(
-        "--options",
-        nargs="+",
-        choices=["raw", "chunked", "html_native", "html_chunked"],
-        default=["raw", "chunked"],
-        help="Which pipeline dataset(s) to deploy (`raw`, `chunked`, `html_native`, `html_chunked`).",
-    )
-    parser.add_argument(
-        "--steps",
-        nargs="+",
-        choices=["upload-gcs", "setup-bq", "import-vertex"],
-        default=["upload-gcs", "setup-bq", "import-vertex"],
-        help="Pipeline stages to run.",
-    )
-    parser.add_argument(
-        "--parsed-html-dir",
-        type=Path,
-        default=None,
-        help="Local directory containing `pages/`, `metadata.jsonl`, and `chunks_bq.jsonl` for action=parse options.",
-    )
-    parser.add_argument(
-        "--materialize-export-table",
-        action="store_true",
-        help="Also materialize physical export tables in the shared BigQuery dataset and import from them.",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Validate files and print planned operations only.")
+    parser = argparse.ArgumentParser(description="Stage 3: Deploy action=parse Option 1 (GCS) & Option 2 (BQ) to GCP.")
+    parser.add_argument("--options", nargs="+", choices=["html_native", "html_chunked"], default=["html_native", "html_chunked"])
+    parser.add_argument("--steps", nargs="+", choices=["upload-gcs", "setup-bq", "import-vertex"], default=["upload-gcs", "setup-bq", "import-vertex"])
+    parser.add_argument("--parsed-html-dir", type=Path, default=None)
+    parser.add_argument("--materialize-export-table", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     add_common_cloud_cli_args(parser)
     args = parser.parse_args()
 
@@ -852,17 +671,15 @@ def main() -> None:
         vertex_project=args.vertex_project,
         vertex_project_number=args.vertex_project_number,
         vertex_location=args.vertex_location,
-        raw_datastore_id=args.raw_datastore_id,
-        chunked_datastore_id=args.chunked_datastore_id,
         html_native_datastore_id=args.html_native_datastore_id,
         html_chunked_datastore_id=args.html_chunked_datastore_id,
         parsed_html_dir=args.parsed_html_dir,
-        import_source=args.import_source,
         materialize_export_table=args.materialize_export_table,
-        upload_all_variants=args.upload_all_variants,
         reconciliation_mode=args.reconciliation_mode,
         use_incremental_manifest=args.use_incremental_manifest,
         html_chunk_size=args.html_chunk_size,
+        import_timeout_seconds=args.import_timeout,
+        no_wait=args.no_wait,
         dry_run=args.dry_run,
     )
 
