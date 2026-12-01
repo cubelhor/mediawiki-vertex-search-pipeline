@@ -475,7 +475,8 @@ def ensure_datastore_schema(
     vertex_project: str,
     vertex_location: str,
     datastore_id: str,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 1800,
+    no_wait: bool = False,
     dry_run: bool = False,
 ) -> bool:
     """Idempotently ensure `categories` (`keyPropertyMapping='category'`) has `retrievable=True` on `default_schema`."""
@@ -508,12 +509,20 @@ def ensure_datastore_schema(
             schema=v1.Schema(name=schema_name, json_schema=json.dumps(updated_doc)),
         )
     )
-    operation.result(timeout=timeout_seconds)
+    op_name = getattr(getattr(operation, "operation", None), "name", "")
     logger.info(
-        "Updated Vertex schema on %s: categories=%s",
+        "Submitted Vertex schema update for %s: %s (re-indexing in GCP; %s)",
         datastore_id,
-        json.dumps(updated_doc["properties"]["categories"]),
+        op_name or "operation started",
+        "not waiting (--no-wait)" if no_wait else f"waiting up to {timeout_seconds}s...",
     )
+    if not no_wait:
+        operation.result(timeout=timeout_seconds)
+        logger.info(
+            "Completed Vertex schema update on %s: categories=%s",
+            datastore_id,
+            json.dumps(updated_doc["properties"]["categories"]),
+        )
     return True
 
 
@@ -522,10 +531,11 @@ def update_vertex_schemas(
     vertex_location: str,
     specs: Sequence[DeployOptionSpec],
     html_chunk_size: int = 500,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 1800,
+    no_wait: bool = False,
     dry_run: bool = False,
 ) -> None:
-    """Ensure datastores exist and configure `categories` for retrieval, filtering, search, and dynamic faceting."""
+    """Ensure datastores exist and configure `categories` as retrievable (`keyPropertyMapping='category'`)."""
     dst_proj = validate_gcp_project_id(vertex_project)
     for spec in specs:
         if not dry_run:
@@ -542,6 +552,7 @@ def update_vertex_schemas(
             vertex_location=vertex_location,
             datastore_id=spec.datastore_id,
             timeout_seconds=timeout_seconds,
+            no_wait=no_wait,
             dry_run=dry_run,
         )
 
@@ -785,6 +796,7 @@ def run_cloud_deployment(
             vertex_location=vertex_location,
             specs=selected,
             html_chunk_size=html_chunk_size,
+            no_wait=no_wait,
             dry_run=dry_run,
         )
         schema_updated = True
