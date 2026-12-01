@@ -413,17 +413,15 @@ def ensure_datastore(
     return result.name
 
 
-_CATEGORIES_REQUIRED_ITEM_FLAGS: Dict[str, Any] = {
-    "type": "string",
-    "indexable": True,
-    "searchable": True,
-    "retrievable": True,
-    "dynamicFacetable": True,
-}
+def patch_schema_for_categories(
+    schema_doc: Dict[str, Any],
+    include_dynamic_facetable: bool = True,
+) -> Tuple[Dict[str, Any], bool]:
+    """Ensure `properties.categories` has `keyPropertyMapping='category'` + `retrievable=True` (+ optional `dynamicFacetable`).
 
-
-def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """Ensure `properties.categories` has `keyPropertyMapping='category'` + retrieval/filter/facet flags."""
+    Discovery Engine automatically makes `keyPropertyMapping` fields `indexable` and `searchable`
+    and rejects explicit `indexable` or `searchable` annotations on them with HTTP 400.
+    """
     updated = copy.deepcopy(schema_doc) if isinstance(schema_doc, dict) else {}
     if "$schema" not in updated:
         updated["$schema"] = "https://json-schema.org/draft/2020-12/schema"
@@ -445,10 +443,17 @@ def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, A
         items = {}
         cat_prop["items"] = items
 
+    items["type"] = "string"
     if not items.get("keyPropertyMapping"):
         items["keyPropertyMapping"] = "category"
-    for flag_key, flag_val in _CATEGORIES_REQUIRED_ITEM_FLAGS.items():
-        items[flag_key] = flag_val
+    # Key properties are implicitly indexable & searchable; explicit flags cause 400 InvalidArgument.
+    items.pop("indexable", None)
+    items.pop("searchable", None)
+    items["retrievable"] = True
+    if include_dynamic_facetable:
+        items["dynamicFacetable"] = True
+    else:
+        items.pop("dynamicFacetable", None)
 
     return updated, updated != schema_doc
 
@@ -478,7 +483,7 @@ def ensure_datastore_schema(
     timeout_seconds: int = 600,
     dry_run: bool = False,
 ) -> bool:
-    """Idempotently ensure `categories` is indexable, searchable, retrievable, and dynamicFacetable on `default_schema`."""
+    """Idempotently ensure `categories` (`keyPropertyMapping='category'`) is `retrievable` (+ `dynamicFacetable` if supported)."""
     dst_proj = validate_gcp_project_id(vertex_project)
     schema_name = (
         f"projects/{dst_proj}/locations/{vertex_location}/collections/default_collection"
@@ -487,28 +492,50 @@ def ensure_datastore_schema(
     if dry_run:
         logger.info(
             "[DRY-RUN] Ensure Vertex schema `categories` flags "
-            "(keyPropertyMapping='category', indexable, searchable, retrievable, dynamicFacetable) on %s",
+            "(keyPropertyMapping='category', retrievable=true, dynamicFacetable=true) on %s",
             schema_name,
         )
         return False
 
+    from google.api_core.exceptions import InvalidArgument
     from google.cloud import discoveryengine_v1 as v1
 
     schema_client = v1.SchemaServiceClient(client_options=_get_discovery_client_options(vertex_location))
     existing = schema_client.get_schema(name=schema_name)
     current_doc = _parse_schema_proto_to_dict(existing)
-    updated_doc, changed = patch_schema_for_categories(current_doc)
+    updated_doc, changed = patch_schema_for_categories(current_doc, include_dynamic_facetable=True)
 
     if not changed:
-        logger.info("Vertex schema already configures `categories` for retrieval/filtering/faceting: %s", datastore_id)
+        logger.info("Vertex schema already configures `categories` for retrieval/faceting: %s", datastore_id)
         return False
 
-    operation = schema_client.update_schema(
-        request=v1.UpdateSchemaRequest(
-            schema=v1.Schema(name=schema_name, json_schema=json.dumps(updated_doc)),
+    try:
+        operation = schema_client.update_schema(
+            request=v1.UpdateSchemaRequest(
+                schema=v1.Schema(name=schema_name, json_schema=json.dumps(updated_doc)),
+            )
         )
-    )
-    operation.result(timeout=timeout_seconds)
+        operation.result(timeout=timeout_seconds)
+    except InvalidArgument as exc:
+        if "dynamicfacetable" not in str(exc).lower() and "dynamic_facetable" not in str(exc).lower():
+            raise
+        logger.warning(
+            "Vertex rejected `dynamicFacetable` on key property `categories` for %s (%s); "
+            "falling back to `retrievable=true` (indexable & searchable remain enabled via keyPropertyMapping='category').",
+            datastore_id,
+            exc,
+        )
+        updated_doc, fallback_changed = patch_schema_for_categories(current_doc, include_dynamic_facetable=False)
+        if not fallback_changed:
+            logger.info("Vertex schema already configures `categories` with retrievable=true: %s", datastore_id)
+            return False
+        operation = schema_client.update_schema(
+            request=v1.UpdateSchemaRequest(
+                schema=v1.Schema(name=schema_name, json_schema=json.dumps(updated_doc)),
+            )
+        )
+        operation.result(timeout=timeout_seconds)
+
     logger.info(
         "Updated Vertex schema on %s: categories=%s",
         datastore_id,

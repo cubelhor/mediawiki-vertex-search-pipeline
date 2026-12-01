@@ -320,6 +320,7 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
             self.assertTrue((parsed_dir / "chunks_bq.jsonl").is_file())
 
     def test_categories_schema_patch_and_idempotent_update(self) -> None:
+        from google.api_core.exceptions import InvalidArgument
         from google.cloud import discoveryengine_v1 as v1
 
         # Case 1: Live default starter schema (keyPropertyMapping='category' without retrievable/dynamicFacetable)
@@ -335,8 +336,9 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
         self.assertTrue(changed)
         cat_items = updated["properties"]["categories"]["items"]
         self.assertEqual(cat_items["keyPropertyMapping"], "category")
-        self.assertTrue(cat_items["indexable"])
-        self.assertTrue(cat_items["searchable"])
+        # Discovery Engine forbids explicit indexable/searchable on keyPropertyMapping fields!
+        self.assertNotIn("indexable", cat_items)
+        self.assertNotIn("searchable", cat_items)
         self.assertTrue(cat_items["retrievable"])
         self.assertTrue(cat_items["dynamicFacetable"])
         # Other properties preserved untouched
@@ -347,11 +349,13 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(updated_again, updated)
 
-        # Case 2: Schema missing categories completely gets created cleanly
+        # Case 2: Schema missing categories completely gets created cleanly without forbidden flags
         empty_updated, empty_changed = _step3.patch_schema_for_categories({"type": "object", "properties": {}})
         self.assertTrue(empty_changed)
         self.assertEqual(empty_updated["properties"]["categories"]["items"]["keyPropertyMapping"], "category")
         self.assertTrue(empty_updated["properties"]["categories"]["items"]["retrievable"])
+        self.assertNotIn("indexable", empty_updated["properties"]["categories"]["items"])
+        self.assertNotIn("searchable", empty_updated["properties"]["categories"]["items"])
 
         # Case 3: ensure_datastore_schema calls update_schema once, then skips when already configured
         mock_client = MagicMock()
@@ -376,6 +380,28 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
         self.assertFalse(did_update_2)
         self.assertEqual(mock_client.update_schema.call_count, 1)
         mock_op.result.assert_called_once()
+
+        # Case 4: Graceful fallback to retrievable=true if Vertex rejects dynamicFacetable on key property
+        fallback_client = MagicMock()
+        fallback_op = MagicMock()
+        fallback_client.get_schema.return_value = MagicMock(json_schema=json.dumps(live_schema), struct_schema=None)
+        fallback_client.update_schema.side_effect = [
+            InvalidArgument("Key property categories should not contain dynamicFacetable annotation."),
+            fallback_op,
+        ]
+        with patch.object(v1, "SchemaServiceClient", return_value=fallback_client):
+            did_fallback = _step3.ensure_datastore_schema(
+                vertex_project=DEFAULT_VERTEX_PROJECT,
+                vertex_location="eu",
+                datastore_id="gemini-enterprise-wiki-html-native",
+            )
+        self.assertTrue(did_fallback)
+        self.assertEqual(fallback_client.update_schema.call_count, 2)
+        second_schema = json.loads(fallback_client.update_schema.call_args_list[1].kwargs["request"].schema.json_schema)
+        self.assertTrue(second_schema["properties"]["categories"]["items"]["retrievable"])
+        self.assertNotIn("dynamicFacetable", second_schema["properties"]["categories"]["items"])
+        self.assertNotIn("indexable", second_schema["properties"]["categories"]["items"])
+        self.assertNotIn("searchable", second_schema["properties"]["categories"]["items"])
 
 
 if __name__ == "__main__":
