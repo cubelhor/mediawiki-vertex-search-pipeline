@@ -194,6 +194,7 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
             m1 = _step1.crawl_parsed_html_wiki(output_dir=out_dir, page_ids=[3687], workers=1, session=sess1)
             self.assertEqual((m1["parsed_count"], m1["reused_count"]), (1, 0))
             self.assertTrue((out_dir / "pages" / "page-3687.html").is_file())
+            self.assertEqual(sess1.get.call_args_list[0].kwargs["params"].get("clshow"), "!hidden")
 
             # Re-run with unchanged revid -> 0 action=parse calls and empty incremental manifest
             sess2 = MagicMock(trust_env=True, _mw_logged_in=True, cookies=[], headers={}, verify=True)
@@ -317,6 +318,64 @@ class MediaWikiActionParsePipelineTests(unittest.TestCase):
                 ["--skip-crawl", "--parsed-dir", str(parsed_dir), "--limit", "1", "--run-vertex-import", "--dry-run"]
             )
             self.assertTrue((parsed_dir / "chunks_bq.jsonl").is_file())
+
+    def test_categories_schema_patch_and_idempotent_update(self) -> None:
+        from google.cloud import discoveryengine_v1 as v1
+
+        # Case 1: Live default starter schema (keyPropertyMapping='category' without retrievable/dynamicFacetable)
+        live_schema = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "keyPropertyMapping": "title"},
+                "categories": {"type": "array", "items": {"type": "string", "keyPropertyMapping": "category"}},
+            },
+        }
+        updated, changed = _step3.patch_schema_for_categories(live_schema)
+        self.assertTrue(changed)
+        cat_items = updated["properties"]["categories"]["items"]
+        self.assertEqual(cat_items["keyPropertyMapping"], "category")
+        self.assertTrue(cat_items["indexable"])
+        self.assertTrue(cat_items["searchable"])
+        self.assertTrue(cat_items["retrievable"])
+        self.assertTrue(cat_items["dynamicFacetable"])
+        # Other properties preserved untouched
+        self.assertEqual(updated["properties"]["title"], live_schema["properties"]["title"])
+
+        # Re-patching an already configured schema is a no-op (idempotent!)
+        updated_again, changed_again = _step3.patch_schema_for_categories(updated)
+        self.assertFalse(changed_again)
+        self.assertEqual(updated_again, updated)
+
+        # Case 2: Schema missing categories completely gets created cleanly
+        empty_updated, empty_changed = _step3.patch_schema_for_categories({"type": "object", "properties": {}})
+        self.assertTrue(empty_changed)
+        self.assertEqual(empty_updated["properties"]["categories"]["items"]["keyPropertyMapping"], "category")
+        self.assertTrue(empty_updated["properties"]["categories"]["items"]["retrievable"])
+
+        # Case 3: ensure_datastore_schema calls update_schema once, then skips when already configured
+        mock_client = MagicMock()
+        mock_op = MagicMock()
+        mock_client.update_schema.return_value = mock_op
+        mock_client.get_schema.side_effect = [
+            MagicMock(json_schema=json.dumps(live_schema), struct_schema=None),
+            MagicMock(json_schema=json.dumps(updated), struct_schema=None),
+        ]
+        with patch.object(v1, "SchemaServiceClient", return_value=mock_client):
+            did_update_1 = _step3.ensure_datastore_schema(
+                vertex_project=DEFAULT_VERTEX_PROJECT,
+                vertex_location="eu",
+                datastore_id="gemini-enterprise-wiki-html-native",
+            )
+            did_update_2 = _step3.ensure_datastore_schema(
+                vertex_project=DEFAULT_VERTEX_PROJECT,
+                vertex_location="eu",
+                datastore_id="gemini-enterprise-wiki-html-native",
+            )
+        self.assertTrue(did_update_1)
+        self.assertFalse(did_update_2)
+        self.assertEqual(mock_client.update_schema.call_count, 1)
+        mock_op.result.assert_called_once()
 
 
 if __name__ == "__main__":

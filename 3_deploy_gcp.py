@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from wiki_utils import (
     DEFAULT_BQ_LOCATION,
@@ -411,6 +413,139 @@ def ensure_datastore(
     return result.name
 
 
+_CATEGORIES_REQUIRED_ITEM_FLAGS: Dict[str, Any] = {
+    "type": "string",
+    "indexable": True,
+    "searchable": True,
+    "retrievable": True,
+    "dynamicFacetable": True,
+}
+
+
+def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Ensure `properties.categories` has `keyPropertyMapping='category'` + retrieval/filter/facet flags."""
+    updated = copy.deepcopy(schema_doc) if isinstance(schema_doc, dict) else {}
+    if "$schema" not in updated:
+        updated["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    if "type" not in updated:
+        updated["type"] = "object"
+    props = updated.get("properties")
+    if not isinstance(props, dict):
+        props = {}
+        updated["properties"] = props
+
+    cat_prop = props.get("categories")
+    if not isinstance(cat_prop, dict):
+        cat_prop = {}
+        props["categories"] = cat_prop
+    cat_prop["type"] = "array"
+
+    items = cat_prop.get("items")
+    if not isinstance(items, dict):
+        items = {}
+        cat_prop["items"] = items
+
+    if not items.get("keyPropertyMapping"):
+        items["keyPropertyMapping"] = "category"
+    for flag_key, flag_val in _CATEGORIES_REQUIRED_ITEM_FLAGS.items():
+        items[flag_key] = flag_val
+
+    return updated, updated != schema_doc
+
+
+def _parse_schema_proto_to_dict(schema_obj: Any) -> Dict[str, Any]:
+    raw_json = getattr(schema_obj, "json_schema", "") or ""
+    if raw_json:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict):
+            return parsed
+    struct_schema = getattr(schema_obj, "struct_schema", None)
+    if struct_schema:
+        try:
+            from google.protobuf.json_format import MessageToDict
+
+            pb = getattr(struct_schema, "_pb", struct_schema)
+            return MessageToDict(pb)
+        except Exception:
+            return dict(struct_schema)
+    return {}
+
+
+def ensure_datastore_schema(
+    vertex_project: str,
+    vertex_location: str,
+    datastore_id: str,
+    timeout_seconds: int = 600,
+    dry_run: bool = False,
+) -> bool:
+    """Idempotently ensure `categories` is indexable, searchable, retrievable, and dynamicFacetable on `default_schema`."""
+    dst_proj = validate_gcp_project_id(vertex_project)
+    schema_name = (
+        f"projects/{dst_proj}/locations/{vertex_location}/collections/default_collection"
+        f"/dataStores/{datastore_id}/schemas/default_schema"
+    )
+    if dry_run:
+        logger.info(
+            "[DRY-RUN] Ensure Vertex schema `categories` flags "
+            "(keyPropertyMapping='category', indexable, searchable, retrievable, dynamicFacetable) on %s",
+            schema_name,
+        )
+        return False
+
+    from google.cloud import discoveryengine_v1 as v1
+
+    schema_client = v1.SchemaServiceClient(client_options=_get_discovery_client_options(vertex_location))
+    existing = schema_client.get_schema(name=schema_name)
+    current_doc = _parse_schema_proto_to_dict(existing)
+    updated_doc, changed = patch_schema_for_categories(current_doc)
+
+    if not changed:
+        logger.info("Vertex schema already configures `categories` for retrieval/filtering/faceting: %s", datastore_id)
+        return False
+
+    operation = schema_client.update_schema(
+        request=v1.UpdateSchemaRequest(
+            schema=v1.Schema(name=schema_name, json_schema=json.dumps(updated_doc)),
+        )
+    )
+    operation.result(timeout=timeout_seconds)
+    logger.info(
+        "Updated Vertex schema on %s: categories=%s",
+        datastore_id,
+        json.dumps(updated_doc["properties"]["categories"]),
+    )
+    return True
+
+
+def update_vertex_schemas(
+    vertex_project: str,
+    vertex_location: str,
+    specs: Sequence[DeployOptionSpec],
+    html_chunk_size: int = 500,
+    timeout_seconds: int = 600,
+    dry_run: bool = False,
+) -> None:
+    """Ensure datastores exist and configure `categories` for retrieval, filtering, search, and dynamic faceting."""
+    dst_proj = validate_gcp_project_id(vertex_project)
+    for spec in specs:
+        if not dry_run:
+            ensure_datastore(
+                vertex_project=dst_proj,
+                vertex_location=vertex_location,
+                datastore_id=spec.datastore_id,
+                display_name=spec.datastore_display_name,
+                is_unstructured_html=spec.is_unstructured_html,
+                chunk_size=html_chunk_size,
+            )
+        ensure_datastore_schema(
+            vertex_project=dst_proj,
+            vertex_location=vertex_location,
+            datastore_id=spec.datastore_id,
+            timeout_seconds=timeout_seconds,
+            dry_run=dry_run,
+        )
+
+
 def import_into_vertex_datastores(
     bq_project: str,
     bucket_name: str,
@@ -424,6 +559,7 @@ def import_into_vertex_datastores(
     html_chunk_size: int = 500,
     import_timeout_seconds: int = 3600,
     no_wait: bool = False,
+    ensure_schema: bool = True,
     dry_run: bool = False,
 ) -> None:
     src_proj = validate_gcp_project_id(bq_project)
@@ -483,6 +619,12 @@ def import_into_vertex_datastores(
                 is_unstructured_html=True,
                 chunk_size=html_chunk_size,
             )
+            if ensure_schema:
+                ensure_datastore_schema(
+                    vertex_project=dst_proj,
+                    vertex_location=vertex_location,
+                    datastore_id=spec.datastore_id,
+                )
             doc_client = v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
             branch_parent = doc_client.branch_path(
                 project=dst_proj, location=vertex_location, data_store=spec.datastore_id, branch="0"
@@ -534,6 +676,12 @@ def import_into_vertex_datastores(
             display_name=spec.datastore_display_name,
             is_unstructured_html=False,
         )
+        if ensure_schema:
+            ensure_datastore_schema(
+                vertex_project=dst_proj,
+                vertex_location=vertex_location,
+                datastore_id=spec.datastore_id,
+            )
         doc_client = v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
         branch_parent = doc_client.branch_path(
             project=dst_proj, location=vertex_location, data_store=spec.datastore_id, branch="0"
@@ -630,6 +778,17 @@ def run_cloud_deployment(
             dry_run=dry_run,
         )
 
+    schema_updated = False
+    if "update-schema" in steps:
+        update_vertex_schemas(
+            vertex_project=vertex_project,
+            vertex_location=vertex_location,
+            specs=selected,
+            html_chunk_size=html_chunk_size,
+            dry_run=dry_run,
+        )
+        schema_updated = True
+
     if "import-vertex" in steps:
         import_into_vertex_datastores(
             bq_project=bq_project,
@@ -644,6 +803,7 @@ def run_cloud_deployment(
             html_chunk_size=html_chunk_size,
             import_timeout_seconds=import_timeout_seconds,
             no_wait=no_wait,
+            ensure_schema=not schema_updated,
             dry_run=dry_run,
         )
 
@@ -651,7 +811,12 @@ def run_cloud_deployment(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 3: Deploy action=parse Option 1 (GCS) & Option 2 (BQ) to GCP.")
     parser.add_argument("--options", nargs="+", choices=["html_native", "html_chunked"], default=["html_native", "html_chunked"])
-    parser.add_argument("--steps", nargs="+", choices=["upload-gcs", "setup-bq", "import-vertex"], default=["upload-gcs", "setup-bq", "import-vertex"])
+    parser.add_argument(
+        "--steps",
+        nargs="+",
+        choices=["upload-gcs", "setup-bq", "update-schema", "import-vertex"],
+        default=["upload-gcs", "setup-bq", "update-schema", "import-vertex"],
+    )
     parser.add_argument("--parsed-html-dir", type=Path, default=None)
     parser.add_argument("--materialize-export-table", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

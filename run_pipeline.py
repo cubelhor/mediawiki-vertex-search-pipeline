@@ -174,7 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cloud-steps",
         nargs="+",
-        choices=["upload-gcs", "setup-bq", "import-vertex"],
+        choices=["upload-gcs", "setup-bq", "update-schema", "import-vertex"],
         default=_env_list("CLOUD_STEPS", []),
     )
     parser.add_argument("--skip-crawl", action="store_true", default=_env_bool("SKIP_CRAWL", False))
@@ -230,8 +230,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
 
     steps = list(args.cloud_steps) if args.cloud_steps else ["upload-gcs", "setup-bq"]
-    if args.run_vertex_import and "import-vertex" not in steps:
-        steps.append("import-vertex")
+    if args.run_vertex_import:
+        if "update-schema" not in steps:
+            steps.append("update-schema")
+        if "import-vertex" not in steps:
+            steps.append("import-vertex")
 
     _step3.run_cloud_deployment(
         options=args.options,
