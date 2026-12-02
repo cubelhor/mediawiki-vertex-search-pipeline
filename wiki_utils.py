@@ -35,14 +35,14 @@ REQUEST_TIMEOUT_SECONDS = 30
 # Project 1 — Ingestion, Cloud Run Job, Artifact Registry, Cloud Build, and GCS staging (`ing-dev`)
 DEFAULT_SOURCE_PROJECT = os.environ.get("SOURCE_GCP_PROJECT", "prj-c9ec-ing-ds-dev-ec")
 DEFAULT_GCP_REGION = os.environ.get("GCP_REGION", "europe-west4")
-DEFAULT_GCS_BUCKET = os.environ.get("WIKI_GCS_BUCKET", "mediawiki-data-nov-25")
+DEFAULT_GCS_BUCKET = os.environ.get("WIKI_GCS_BUCKET", "aow-mediawiki-ew4-c9ec")
 DEFAULT_GCS_PREFIX = os.environ.get("WIKI_GCS_PREFIX", "")
 
 # Project 2 — Data Domain BigQuery native tables & Authorized Views (`data-dom`)
 DEFAULT_BQ_PROJECT = os.environ.get("BQ_GCP_PROJECT", "prj-c9ec-data-dom-dev-ec")
 DEFAULT_BQ_LOCATION = os.environ.get("BQ_LOCATION", "europe-west4")
-DEFAULT_BQ_SOURCE_DATASET = os.environ.get("BQ_SOURCE_DATASET", "aow_nov_26")
-DEFAULT_BQ_VIEW_DATASET = os.environ.get("BQ_AUTHORIZED_VIEW_DATASET", "wiki_vertex_authorized")
+DEFAULT_BQ_SOURCE_DATASET = os.environ.get("BQ_SOURCE_DATASET", "aow_ew4")
+DEFAULT_BQ_VIEW_DATASET = os.environ.get("BQ_AUTHORIZED_VIEW_DATASET", "wiki_vertex_authorized_ew4")
 
 # Project 3 — Cross-project Vertex AI Search consumer project (`everyday-dev`)
 # Note: Discovery Engine (Vertex AI Search) only supports multi-regions (`eu`, `us`, `global`), not `europe-west4`.

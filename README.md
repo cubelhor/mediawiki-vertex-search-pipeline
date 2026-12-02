@@ -33,7 +33,7 @@ python -m unittest discover -s tests -v
 
 ### 2. One-Time GCS Read Permission (for Option 1 Unstructured HTML)
 ```powershell
-gcloud storage buckets add-iam-policy-binding gs://mediawiki-data-nov-25 --member="serviceAccount:service-7016082038@gcp-sa-discoveryengine.iam.gserviceaccount.com" --role="roles/storage.objectViewer" --project=prj-c9ec-ing-ds-dev-ec
+gcloud storage buckets add-iam-policy-binding gs://aow-mediawiki-ew4-c9ec --member="serviceAccount:service-7016082038@gcp-sa-discoveryengine.iam.gserviceaccount.com" --role="roles/storage.objectViewer" --project=prj-c9ec-ing-ds-dev-ec
 ```
 
 ### 3. Crawl & Deploy Both Options (`1_crawl_html` → `2_chunk_html` → `3_deploy_gcp`)
@@ -64,7 +64,7 @@ python 4_evaluate.py --dataset .\airbus_openwiki_golden_dataset_27.tsv --judge
 ---
 
 ## Security & 3-Project Governance Notes (`europe-west4`)
-- **Ingestion (`prj-c9ec-ing-ds-dev-ec`):** Artifact Registry (`europe-west4`), Cloud Build (`europe-west4`), Cloud Run Job (`europe-west4`, Shared VPC `--vpc-egress=all-traffic`, subnet `100.90.29.64/26`), and GCS staging bucket `gs://mediawiki-data-nov-25`.
-- **Data Domain (`prj-c9ec-data-dom-dev-ec`):** BigQuery base dataset `aow_nov_26` & Authorized View dataset `wiki_vertex_authorized` (defaults to `europe-west4` for new datasets; auto-detects existing dataset location for in-place compatibility).
+- **Ingestion (`prj-c9ec-ing-ds-dev-ec`):** Artifact Registry (`europe-west4`), Cloud Build (`europe-west4`), Cloud Run Job (`europe-west4`, Shared VPC `--vpc-egress=all-traffic`, subnet `100.90.29.64/26`), and GCS staging bucket `gs://aow-mediawiki-ew4-c9ec` (`europe-west4`).
+- **Data Domain (`prj-c9ec-data-dom-dev-ec`):** BigQuery base dataset `aow_ew4` & Authorized View dataset `wiki_vertex_authorized_ew4` (`europe-west4`).
 - **Consumer (`prj-7efd-everydai-dev-4f9a`):** Vertex AI Search (`eu` — Discovery Engine requires multi-region `eu`, `us`, or `global`) datastores & AI Applications; optional Gemini Judge in `europe-west4`.
 - See `cybersecurity_diagrams/CYBERSECURITY_ARCHITECTURE.md` for full network, firewall (`TCP 443` outbound), and auth sequence diagrams.

@@ -2,7 +2,7 @@
 
 3-Project Enterprise Architecture:
   1. Ingestion (`ing-dev`):   Upload rendered `.html` + `metadata.jsonl` (Option 1) and `chunks_bq.jsonl` (Option 2) to GCS.
-  2. Data Domain (`data-dom`): Load Option 2 native BigQuery table (`aow_nov_26`), Authorized View (`wiki_vertex_authorized`),
+  2. Data Domain (`data-dom`): Load Option 2 native BigQuery table (`aow_ew4`), Authorized View (`wiki_vertex_authorized_ew4`),
                                and optional materialized export table.
   3. Consumer (`everyday-dev`): Create/update Vertex AI Search datastores:
                                • `html_native`  -> `CONTENT_REQUIRED` + Layout Parser + 500-token chunker (`INCREMENTAL` default)
