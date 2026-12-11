@@ -14,7 +14,8 @@ ENV PYTHONUNBUFFERED=1 \
     BQ_AUTHORIZED_VIEW_DATASET="wiki_vertex_authorized_ew4" \
     TARGET_VERTEX_PROJECT="prj-7efd-everydai-dev-4f9a" \
     TARGET_VERTEX_PROJECT_NUMBER="7016082038" \
-    VERTEX_LOCATION="eu"
+    VERTEX_LOCATION="eu" \
+    SYNC_CACHE_FROM_GCS="true"
 
 # System CA certificates (Airbus internal root CA is mounted at runtime via Secret Manager -> MEDIAWIKI_CA_BUNDLE)
 RUN apt-get update \

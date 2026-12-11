@@ -107,6 +107,7 @@ def verify_outputs(
     selected_options: List[str],
     min_page_floor: int = 500,
     is_partial_test: bool = False,
+    max_failure_ratio: float = 0.05,
 ) -> Dict[str, Any]:
     """Validate generated Option 1 HTML manifests and Option 2 BQ chunks before touching GCP."""
     manifest_path = parsed_dir / "pages_manifest.json"
@@ -127,6 +128,27 @@ def verify_outputs(
             "Pass --min-page-floor or --limit/--page-ids for partial smoke tests."
         )
 
+    failed_ids = manifest.get("failed_ids") or []
+    fallback_reused_ids = manifest.get("fallback_reused_ids") or []
+    failed_count = len(failed_ids)
+    fallback_count = len(fallback_reused_ids)
+    unrecovered_failed = max(0, failed_count - fallback_count)
+    failure_ratio = failed_count / max(1, page_count + unrecovered_failed)
+    if failed_count > 0 and max_failure_ratio >= 0 and failure_ratio > max_failure_ratio:
+        raise RuntimeError(
+            f"Drop-guard triggered: {failed_count} page(s) failed in Pass 2 "
+            f"({failure_ratio:.1%} > max_failure_ratio={max_failure_ratio:.1%}, fallback_cached={fallback_count}). "
+            "Aborting BEFORE cloud writes."
+        )
+    if failed_count > 0:
+        logger.warning(
+            "Pass 2 reported %d failed page(s) (%d recovered from cached HTML, %.1f%% <= %.1f%% ceiling).",
+            failed_count,
+            fallback_count,
+            failure_ratio * 100.0,
+            max_failure_ratio * 100.0,
+        )
+
     chunk_count = 0
     if "html_chunked" in selected_options:
         if not chunks_path.is_file():
@@ -142,15 +164,17 @@ def verify_outputs(
         "page_count": page_count,
         "parsed_count": int(manifest.get("parsed_count") or 0),
         "reused_count": int(manifest.get("reused_count") or 0),
-        "failed_count": len(manifest.get("failed_ids") or []),
+        "fallback_reused_count": fallback_count,
+        "failed_count": failed_count,
         "html_chunk_count": chunk_count,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     logger.info(
-        "Drop-guard PASSED: pages=%d (newly_parsed=%d, cached=%d, failed=%d), option2_chunks=%d",
+        "Drop-guard PASSED: pages=%d (newly_parsed=%d, cached=%d, fallback_cached=%d, failed=%d), option2_chunks=%d",
         metrics["page_count"],
         metrics["parsed_count"],
         metrics["reused_count"],
+        metrics["fallback_reused_count"],
         metrics["failed_count"],
         metrics["html_chunk_count"],
     )
@@ -189,8 +213,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=None, help="Optional max pages for smoke testing.")
     parser.add_argument("--workers", type=int, default=int(os.environ.get("PARSE_WORKERS", "4")))
     parser.add_argument("--force-reparse", action="store_true", default=_env_bool("FORCE_REPARSE", False))
+    parser.add_argument(
+        "--sync-cache-from-gcs",
+        action="store_true",
+        default=_env_bool("SYNC_CACHE_FROM_GCS", False),
+        help="Restore pages_manifest.json and cached HTML pages from GCS before crawling (ideal for stateless Cloud Run Jobs).",
+    )
     parser.add_argument("--max-tokens", type=int, default=int(os.environ.get("CHUNK_MAX_TOKENS", "450")))
     parser.add_argument("--min-page-floor", type=int, default=int(os.environ.get("MIN_PAGE_FLOOR", "500")))
+    parser.add_argument(
+        "--max-failure-ratio",
+        type=float,
+        default=float(os.environ.get("MAX_FAILURE_RATIO", "0.05")),
+        help="Maximum Pass 2 page failure ratio allowed by drop-guard before aborting cloud writes (default: 0.05).",
+    )
     parser.add_argument("--dry-run", action="store_true", default=_env_bool("DRY_RUN", False))
     return parser
 
@@ -201,6 +237,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     is_partial_test = bool(page_ids or args.limit)
 
     if not args.skip_crawl:
+        if args.sync_cache_from_gcs and not args.skip_cloud and not args.force_reparse:
+            _step3.restore_cache_from_gcs(
+                source_project=args.source_project,
+                bucket_name=args.gcs_bucket,
+                parsed_html_dir=args.parsed_dir,
+                gcs_prefix=args.gcs_prefix,
+                download_html_pages=True,
+                dry_run=args.dry_run,
+            )
         _step1.crawl_parsed_html_wiki(
             output_dir=args.parsed_dir,
             api_url=args.api_url,
@@ -223,6 +268,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         selected_options=args.options,
         min_page_floor=args.min_page_floor,
         is_partial_test=is_partial_test,
+        max_failure_ratio=args.max_failure_ratio,
     )
 
     if args.skip_cloud:

@@ -44,6 +44,7 @@ _SKIP_CLASSES = frozenset(
         "printfooter",
         "mw-empty-elt",
         "magnify",
+        "vertex-inline-url",
     }
 )
 _HEADING_TAGS = frozenset({"h2", "h3", "h4", "h5", "h6"})

@@ -23,6 +23,7 @@ import threading
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
 
 import requests
 
@@ -57,21 +58,97 @@ MAX_HTML_BYTES = 5 * 1024 * 1024  # 5 MB safety ceiling per parsed HTML page
 MAX_CONCURRENT_WORKERS = 8
 
 _DROP_CONTENT_TAGS = frozenset({"script", "iframe", "object", "embed", "applet", "form"})
+# Unambiguously non-content MediaWiki UI chrome stripped before GCS upload to keep HTML chunks lean.
+# Note: `ambox`/`mbox` are intentionally kept because corporate wikis often place deprecation or
+# migration notices (with replacement ServiceNow/portal URLs) inside message-box templates.
+_DROP_CHROME_CLASSES = frozenset(
+    {
+        "navbox",
+        "navbox-inner",
+        "mw-editsection",
+        "toc",
+        "noprint",
+        "catlinks",
+        "printfooter",
+        "mw-empty-elt",
+        "magnify",
+        "vertex-inline-url",  # Makes re-sanitizing previously processed HTML idempotent
+    }
+)
 _VOID_HTML_TAGS = frozenset(
     {"area", "base", "br", "col", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
 _URI_ATTRS = frozenset({"href", "src", "action", "formaction", "xlink:href", "data"})
-_DANGEROUS_URI_RE = re.compile(r"^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:", re.IGNORECASE)
+_DANGEROUS_URI_RE = re.compile(r"^(?:javascript:|vbscript:|data:)", re.IGNORECASE)
+_EXTERNAL_HTTP_URL_RE = re.compile(r"^(?:https?:)?//[^\s/]", re.IGNORECASE)
 _GCS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
 
 
 class _SafeHtmlSanitizer(HTMLParser):
-    """Strip active executable elements (`<script>`, `<iframe>`, `on*` handlers, `javascript:` URIs) from HTML."""
+    """Strip active executable elements and noisy MediaWiki chrome, and inline actionable external/intranet URLs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self._out: List[str] = []
         self._drop_stack: List[str] = []
+        self._anchor_stack: List[Tuple[Optional[str], List[str]]] = []
+
+    @staticmethod
+    def _is_dangerous_uri(raw_val: str) -> bool:
+        compact = re.sub(r"[\x00-\x20]+", "", raw_val or "")
+        return bool(_DANGEROUS_URI_RE.match(compact))
+
+    @classmethod
+    def _extract_inline_http_url(cls, attrs: List[Tuple[str, Optional[str]]]) -> Optional[str]:
+        """Return a normalized, Markdown-safe http(s):// href for plain-text inlining, or None."""
+        for raw_name, raw_val in attrs:
+            if (raw_name or "").strip().lower() != "href" or not raw_val:
+                continue
+            if cls._is_dangerous_uri(raw_val):
+                return None
+            cleaned = strip_invisible_chars(raw_val).strip()
+            if not _EXTERNAL_HTTP_URL_RE.match(cleaned) or re.search(r"[\x00-\x1f\x7f]", cleaned):
+                return None
+            if cleaned.startswith("//"):
+                cleaned = f"https:{cleaned}"
+            # Percent-encode characters that break downstream Markdown [label](url) or auto-linkers.
+            encoded_url = cleaned.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+            parsed = urlparse(encoded_url)
+            if (
+                parsed.scheme.lower() in ("http", "https")
+                and parsed.netloc
+                and not any(tok in parsed.netloc for tok in ("%20", "%28", "%29"))
+            ):
+                return encoded_url
+            return None
+        return None
+
+    @staticmethod
+    def _has_drop_chrome_class(attrs: List[Tuple[str, Optional[str]]]) -> bool:
+        for raw_name, raw_val in attrs:
+            if (raw_name or "").strip().lower() == "class" and raw_val:
+                classes = {cls.lower() for cls in raw_val.split()}
+                if classes & _DROP_CHROME_CLASSES:
+                    return True
+        return False
+
+    @staticmethod
+    def _anchor_text_contains_url(anchor_text: str, encoded_url: str) -> bool:
+        norm_text = re.sub(r"\s+", " ", strip_invisible_chars(anchor_text)).strip().lower()
+        if not norm_text:
+            return False
+        unencoded = encoded_url.replace("%20", " ").replace("%28", "(").replace("%29", ")")
+        candidates = {
+            encoded_url.strip().lower(),
+            encoded_url.strip().rstrip("/").lower(),
+            unencoded.strip().lower(),
+            unencoded.strip().rstrip("/").lower(),
+        }
+        if encoded_url.lower().startswith("https://"):
+            proto_rel = encoded_url[len("https:") :].strip().lower()
+            candidates.add(proto_rel)
+            candidates.add(proto_rel.rstrip("/"))
+        return any(c and c in norm_text for c in candidates)
 
     def _clean_attrs(self, attrs: List[Tuple[str, Optional[str]]]) -> str:
         parts: List[str] = []
@@ -82,48 +159,72 @@ class _SafeHtmlSanitizer(HTMLParser):
             if raw_val is None:
                 parts.append(f" {name}")
                 continue
-            if name in _URI_ATTRS and _DANGEROUS_URI_RE.match(raw_val):
+            if name in _URI_ATTRS and self._is_dangerous_uri(raw_val):
                 continue
             parts.append(f' {name}="{html.escape(raw_val, quote=True)}"')
         return "".join(parts)
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         lower = tag.lower()
-        if lower in _DROP_CONTENT_TAGS:
+        if self._drop_stack:
             if lower not in _VOID_HTML_TAGS:
                 self._drop_stack.append(lower)
             return
-        if self._drop_stack:
+        if lower in _DROP_CONTENT_TAGS or self._has_drop_chrome_class(attrs):
+            if lower not in _VOID_HTML_TAGS:
+                self._drop_stack.append(lower)
             return
+        if lower == "a":
+            self._anchor_stack.append((self._extract_inline_http_url(attrs), []))
         self._out.append(f"<{lower}{self._clean_attrs(attrs)}>")
 
     def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         lower = tag.lower()
-        if lower in _DROP_CONTENT_TAGS or self._drop_stack:
+        if self._drop_stack or lower in _DROP_CONTENT_TAGS or self._has_drop_chrome_class(attrs):
             return
         self._out.append(f"<{lower}{self._clean_attrs(attrs)} />")
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
-        if lower in _DROP_CONTENT_TAGS:
-            if self._drop_stack and self._drop_stack[-1] == lower:
-                self._drop_stack.pop()
+        if self._drop_stack:
+            if lower in self._drop_stack:
+                while self._drop_stack:
+                    popped = self._drop_stack.pop()
+                    if popped == lower:
+                        break
             return
-        if self._drop_stack or lower in _VOID_HTML_TAGS:
+        if lower in _VOID_HTML_TAGS:
             return
         self._out.append(f"</{lower}>")
+        if lower == "a" and self._anchor_stack:
+            ext_url, text_parts = self._anchor_stack.pop()
+            if ext_url and not self._anchor_text_contains_url("".join(text_parts), ext_url):
+                escaped_url = html.escape(ext_url, quote=True)
+                self._out.append(f'<span class="vertex-inline-url"> — {escaped_url}</span>')
 
     def handle_data(self, data: str) -> None:
         if not self._drop_stack:
             self._out.append(data)
+            for _, parts in self._anchor_stack:
+                parts.append(data)
 
     def handle_entityref(self, name: str) -> None:
         if not self._drop_stack:
-            self._out.append(f"&{name};")
+            raw = f"&{name};"
+            self._out.append(raw)
+            if self._anchor_stack:
+                unescaped = html.unescape(raw)
+                for _, parts in self._anchor_stack:
+                    parts.append(unescaped)
 
     def handle_charref(self, name: str) -> None:
         if not self._drop_stack:
-            self._out.append(f"&#{name};")
+            raw = f"&#{name};"
+            self._out.append(raw)
+            if self._anchor_stack:
+                unescaped = html.unescape(raw)
+                for _, parts in self._anchor_stack:
+                    parts.append(unescaped)
 
     def handle_comment(self, data: str) -> None:
         # Drop HTML comments (MediaWiki parser report timing comments add noise)
@@ -539,7 +640,7 @@ def crawl_parsed_html_wiki(
     pages_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "pages_manifest.json"
 
-    prev_by_id = {} if force_reparse else _load_existing_manifest(manifest_path)
+    prev_by_id = _load_existing_manifest(manifest_path)
 
     primary_sess = session or create_mediawiki_session(bypass_proxy=bypass_proxy, cookie_file=cookie_file)
     maybe_login_mediawiki(primary_sess, base_url, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -688,10 +789,39 @@ def crawl_parsed_html_wiki(
                     if done_count % 100 == 0 or done_count == len(to_parse):
                         logger.info("Parsed %d/%d page(s)...", done_count, len(to_parse))
 
-        all_pages_map: Dict[int, Dict[str, Any]] = {**reused_pages, **parsed_pages}
+        fallback_reused_pages: Dict[int, Dict[str, Any]] = {}
+        for failed_pid in sorted(set(failed_ids)):
+            prev = prev_by_id.get(failed_pid)
+            if prev is None:
+                continue
+            doc_id = str(prev.get("id") or make_rfc1034_id(f"page-{failed_pid}", fallback=f"page-{failed_pid}"))
+            html_name = str(prev.get("html_file") or f"{doc_id}.html")
+            cached_html = safe_child_path(pages_dir, html_name)
+            if cached_html.is_file() and cached_html.stat().st_size > 0:
+                preserved = dict(prev)
+                preserved["id"] = doc_id
+                preserved["html_file"] = cached_html.name
+                preserved["bytes"] = cached_html.stat().st_size
+                fallback_reused_pages[failed_pid] = preserved
+                logger.warning(
+                    "Falling back to cached HTML (revid=%s) for transiently failed page_id=%d; will retry on next run.",
+                    preserved.get("revid"),
+                    failed_pid,
+                )
+
+        all_pages_map: Dict[int, Dict[str, Any]] = {**reused_pages, **fallback_reused_pages, **parsed_pages}
         all_pages = sorted(all_pages_map.values(), key=lambda r: int(r["page_id"]))
         changed_ids = sorted(parsed_pages.keys())
-        deleted_ids = sorted(set(prev_by_id.keys()) - set(all_pages_map.keys())) if not page_ids and not limit else []
+        discovered_ids = {int(m["page_id"]) for m in discovered}
+        deleted_ids = sorted(set(prev_by_id.keys()) - discovered_ids) if not page_ids and not limit else []
+
+        for del_pid in deleted_ids:
+            prev_del = prev_by_id.get(del_pid) or {}
+            del_doc_id = str(prev_del.get("id") or make_rfc1034_id(f"page-{del_pid}", fallback=f"page-{del_pid}"))
+            del_html_name = str(prev_del.get("html_file") or f"{del_doc_id}.html")
+            safe_child_path(pages_dir, del_html_name).unlink(missing_ok=True)
+        if deleted_ids:
+            logger.info("Removed %d deleted wiki page HTML file(s) from local cache.", len(deleted_ids))
 
         prefix_part = f"{gcs_prefix.strip('/')}/" if gcs_prefix.strip("/") else ""
         subdir_clean = html_gcs_subdir.strip("/")
@@ -741,7 +871,8 @@ def crawl_parsed_html_wiki(
             "total_pages": len(all_pages),
             "parsed_count": len(parsed_pages),
             "reused_count": len(reused_pages),
-            "failed_ids": sorted(failed_ids),
+            "fallback_reused_ids": sorted(fallback_reused_pages.keys()),
+            "failed_ids": sorted(set(failed_ids)),
             "changed_ids": changed_ids,
             "deleted_ids": deleted_ids,
             "pages": all_pages,
@@ -749,11 +880,13 @@ def crawl_parsed_html_wiki(
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         logger.info(
-            "Saved %d parsed HTML pages (%d newly parsed, %d cached, %d failed) -> %s",
+            "Saved %d parsed HTML pages (%d newly parsed, %d cached, %d fallback-cached, %d failed, %d deleted) -> %s",
             len(all_pages),
             len(parsed_pages),
             len(reused_pages),
-            len(failed_ids),
+            len(fallback_reused_pages),
+            len(set(failed_ids)),
+            len(deleted_ids),
             output_dir,
         )
         return manifest

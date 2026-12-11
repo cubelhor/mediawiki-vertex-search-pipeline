@@ -5,7 +5,7 @@
   2. Data Domain (`data-dom`): Load Option 2 native BigQuery table (`aow_ew4`), Authorized View (`wiki_vertex_authorized_ew4`),
                                and optional materialized export table.
   3. Consumer (`everyday-dev`): Create/update Vertex AI Search datastores:
-                               • `html_native`  -> `CONTENT_REQUIRED` + Layout Parser + 500-token chunker (`INCREMENTAL` default)
+                               • `html_native`  -> `CONTENT_REQUIRED` + Layout Parser + 300-token chunker (`INCREMENTAL` default)
                                • `html_chunked` -> `NO_CONTENT` structured BigQuery import (`FULL` default)
 """
 
@@ -34,6 +34,8 @@ from wiki_utils import (
     DEFAULT_VERTEX_PROJECT,
     DEFAULT_VERTEX_PROJECT_NUMBER,
     get_logger,
+    make_rfc1034_id,
+    safe_child_path,
 )
 
 logger = get_logger("3_deploy_gcp")
@@ -56,8 +58,10 @@ class DeployOptionSpec:
     # Option 1 (Unstructured HTML) fields
     local_html_pages_dir: Optional[Path] = None
     local_incremental_manifest: Optional[Path] = None
+    local_pages_manifest: Optional[Path] = None
     gcs_html_pages_prefix: str = ""
     gcs_incremental_manifest_blob: str = ""
+    gcs_pages_manifest_blob: str = ""
     # Option 2 (BigQuery Authorized View) fields
     bq_source_table: str = ""
     bq_authorized_view: str = ""
@@ -95,7 +99,7 @@ def build_option_specs(
     return [
         DeployOptionSpec(
             key="html_native",
-            label="Option 1 HTML (GCS Unstructured + Vertex Layout Parser & 500-token Auto-Chunker)",
+            label="Option 1 HTML (GCS Unstructured + Vertex Layout Parser & 300-token Auto-Chunker)",
             datastore_id=html_native_datastore_id,
             datastore_display_name="Airbus Wiki - Option 1 HTML (Vertex Layout Parser)",
             is_unstructured_html=True,
@@ -103,8 +107,10 @@ def build_option_specs(
             gcs_manifest_or_bq_blob=f"{prefix_part}option1_html/metadata.jsonl",
             local_html_pages_dir=html_root / "pages",
             local_incremental_manifest=html_root / "metadata_incremental.jsonl",
+            local_pages_manifest=html_root / "pages_manifest.json",
             gcs_html_pages_prefix=f"{prefix_part}option1_html/pages",
             gcs_incremental_manifest_blob=f"{prefix_part}option1_html/metadata_incremental.jsonl",
+            gcs_pages_manifest_blob=f"{prefix_part}option1_html/pages_manifest.json",
         ),
         DeployOptionSpec(
             key="html_chunked",
@@ -160,12 +166,171 @@ def build_authorized_view_sql(project_id: str, source_dataset: str, source_table
     )
 
 
+def _load_pages_manifest(manifest_path: Optional[Path]) -> Dict[str, Any]:
+    if manifest_path is None or not manifest_path.is_file():
+        return {}
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception as exc:
+        logger.warning("Could not parse %s (%s); falling back to full file discovery.", manifest_path, exc)
+        return {}
+
+
+def _extract_deleted_doc_ids(manifest: Dict[str, Any]) -> List[str]:
+    raw_ids = manifest.get("deleted_ids") or []
+    doc_ids: List[str] = []
+    seen = set()
+    for raw in raw_ids:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        doc_id = make_rfc1034_id(f"page-{pid}", fallback=f"page-{pid}")
+        if doc_id not in seen:
+            seen.add(doc_id)
+            doc_ids.append(doc_id)
+    return doc_ids
+
+
+def restore_cache_from_gcs(
+    source_project: str,
+    bucket_name: str,
+    parsed_html_dir: Path,
+    gcs_prefix: str = DEFAULT_GCS_PREFIX,
+    html_gcs_subdir: str = "option1_html",
+    download_html_pages: bool = True,
+    download_workers: int = 8,
+    dry_run: bool = False,
+    storage_client: Any = None,
+) -> Dict[str, Any]:
+    """Restore `pages_manifest.json` and missing cached `.html` pages from GCS for stateless Cloud Run Jobs."""
+    proj = validate_gcp_project_id(source_project)
+    bucket_clean = validate_gcs_bucket(bucket_name)
+    prefix = gcs_prefix.strip("/")
+    prefix_part = f"{prefix}/" if prefix else ""
+    subdir_clean = html_gcs_subdir.strip("/")
+    manifest_blob_name = f"{prefix_part}{subdir_clean}/pages_manifest.json"
+    pages_prefix = f"{prefix_part}{subdir_clean}/pages"
+
+    if dry_run:
+        logger.info(
+            "[DRY-RUN] Would restore revid cache from gs://%s/%s -> %s (download_html_pages=%s)",
+            bucket_clean,
+            manifest_blob_name,
+            parsed_html_dir,
+            download_html_pages,
+        )
+        return {
+            "manifest_restored": False,
+            "pages_downloaded": 0,
+            "pages_already_local": 0,
+            "pages_missing_remote": 0,
+        }
+
+    from google.api_core.exceptions import NotFound
+    from google.cloud import storage
+
+    client = storage_client or storage.Client(project=proj)
+    bucket = client.bucket(bucket_clean)
+    parsed_html_dir.mkdir(parents=True, exist_ok=True)
+    pages_dir = parsed_html_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    local_manifest_path = parsed_html_dir / "pages_manifest.json"
+
+    try:
+        raw_bytes = bucket.blob(manifest_blob_name).download_as_bytes()
+    except NotFound:
+        logger.info(
+            "No remote cache manifest at gs://%s/%s; starting fresh crawl.",
+            bucket_clean,
+            manifest_blob_name,
+        )
+        return {
+            "manifest_restored": False,
+            "pages_downloaded": 0,
+            "pages_already_local": 0,
+            "pages_missing_remote": 0,
+        }
+
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest root must be a JSON object")
+    except Exception as exc:
+        logger.warning("Remote cache manifest gs://%s/%s is invalid (%s); ignoring.", bucket_clean, manifest_blob_name, exc)
+        return {
+            "manifest_restored": False,
+            "pages_downloaded": 0,
+            "pages_already_local": 0,
+            "pages_missing_remote": 0,
+        }
+
+    local_manifest_path.write_bytes(raw_bytes)
+
+    pages_downloaded = 0
+    pages_already_local = 0
+    pages_missing_remote = 0
+
+    if download_html_pages:
+        to_download: List[Tuple[str, Path]] = []
+        for row in manifest.get("pages") or []:
+            if not isinstance(row, dict) or not row.get("page_id"):
+                continue
+            pid = int(row["page_id"])
+            doc_id = str(row.get("id") or make_rfc1034_id(f"page-{pid}", fallback=f"page-{pid}"))
+            html_name = str(row.get("html_file") or f"{doc_id}.html")
+            local_html = safe_child_path(pages_dir, html_name)
+            if local_html.is_file() and local_html.stat().st_size > 0:
+                pages_already_local += 1
+            else:
+                to_download.append((f"{pages_prefix}/{local_html.name}", local_html))
+
+        safe_workers = max(1, min(int(download_workers), 16))
+
+        def _download_one(item: Tuple[str, Path]) -> str:
+            blob_name, dest = item
+            try:
+                data = bucket.blob(blob_name).download_as_bytes()
+            except NotFound:
+                return "missing"
+            dest.write_bytes(data)
+            return "downloaded"
+
+        if to_download:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as pool:
+                for outcome in pool.map(_download_one, to_download):
+                    if outcome == "downloaded":
+                        pages_downloaded += 1
+                    else:
+                        pages_missing_remote += 1
+
+    logger.info(
+        "Restored GCS revid cache from gs://%s/%s: downloaded=%d, already_local=%d, missing_remote=%d",
+        bucket_clean,
+        manifest_blob_name,
+        pages_downloaded,
+        pages_already_local,
+        pages_missing_remote,
+    )
+    return {
+        "manifest_restored": True,
+        "pages_downloaded": pages_downloaded,
+        "pages_already_local": pages_already_local,
+        "pages_missing_remote": pages_missing_remote,
+    }
+
+
 def upload_to_gcs(
     source_project: str,
     bucket_name: str,
     specs: Sequence[DeployOptionSpec],
+    use_incremental_manifest: bool = False,
     dry_run: bool = False,
     upload_workers: int = 8,
+    storage_client: Any = None,
 ) -> None:
     proj = validate_gcp_project_id(source_project)
     bucket_clean = validate_gcs_bucket(bucket_name)
@@ -178,46 +343,128 @@ def upload_to_gcs(
             if not spec.local_manifest_or_bq_jsonl.is_file():
                 raise FileNotFoundError(f"Missing Option 1 HTML metadata JSONL: {spec.local_manifest_or_bq_jsonl}")
 
-            html_files = sorted(pages_dir.glob("*.html"))
-            manifest_targets = [(spec.local_manifest_or_bq_jsonl, spec.gcs_manifest_or_bq_blob)]
+            pages_manifest = _load_pages_manifest(spec.local_pages_manifest)
+            pages_prefix = spec.gcs_html_pages_prefix.strip("/")
+            deleted_doc_ids = _extract_deleted_doc_ids(pages_manifest)
+            deleted_blob_names = [f"{pages_prefix}/{doc_id}.html" for doc_id in deleted_doc_ids]
+
+            pages_rows = pages_manifest.get("pages") if isinstance(pages_manifest.get("pages"), list) else None
+            changed_ids_raw = pages_manifest.get("changed_ids") if isinstance(pages_manifest.get("changed_ids"), list) else None
+
+            if use_incremental_manifest and changed_ids_raw is not None:
+                changed_set = {int(pid) for pid in changed_ids_raw if int(pid) > 0}
+                html_by_pid: Dict[int, str] = {}
+                for row in pages_rows or []:
+                    if isinstance(row, dict) and row.get("page_id"):
+                        r_pid = int(row["page_id"])
+                        r_doc_id = str(row.get("id") or make_rfc1034_id(f"page-{r_pid}", fallback=f"page-{r_pid}"))
+                        html_by_pid[r_pid] = str(row.get("html_file") or f"{r_doc_id}.html")
+                html_files: List[Path] = []
+                for pid in sorted(changed_set):
+                    html_name = html_by_pid.get(pid) or f"{make_rfc1034_id(f'page-{pid}', fallback=f'page-{pid}')}.html"
+                    candidate = safe_child_path(pages_dir, html_name)
+                    if candidate.is_file():
+                        html_files.append(candidate)
+                upload_mode_label = "incremental"
+            elif pages_rows is not None:
+                html_files = []
+                for row in pages_rows:
+                    if not isinstance(row, dict) or not row.get("page_id"):
+                        continue
+                    r_pid = int(row["page_id"])
+                    r_doc_id = str(row.get("id") or make_rfc1034_id(f"page-{r_pid}", fallback=f"page-{r_pid}"))
+                    candidate = safe_child_path(pages_dir, str(row.get("html_file") or f"{r_doc_id}.html"))
+                    if candidate.is_file():
+                        html_files.append(candidate)
+                html_files.sort()
+                upload_mode_label = "full"
+            else:
+                html_files = sorted(pages_dir.glob("*.html"))
+                upload_mode_label = "full"
+
+            manifest_targets: List[Tuple[Path, str, str]] = [
+                (spec.local_manifest_or_bq_jsonl, spec.gcs_manifest_or_bq_blob, "application/jsonl; charset=utf-8")
+            ]
             if (
                 spec.local_incremental_manifest
                 and spec.local_incremental_manifest.is_file()
                 and spec.gcs_incremental_manifest_blob
             ):
-                manifest_targets.append((spec.local_incremental_manifest, spec.gcs_incremental_manifest_blob))
+                manifest_targets.append(
+                    (
+                        spec.local_incremental_manifest,
+                        spec.gcs_incremental_manifest_blob,
+                        "application/jsonl; charset=utf-8",
+                    )
+                )
+            if (
+                spec.local_pages_manifest
+                and spec.local_pages_manifest.is_file()
+                and spec.gcs_pages_manifest_blob
+            ):
+                manifest_targets.append(
+                    (
+                        spec.local_pages_manifest,
+                        spec.gcs_pages_manifest_blob,
+                        "application/json; charset=utf-8",
+                    )
+                )
 
             if dry_run:
                 logger.info(
-                    "[DRY-RUN] Would upload %d .html file(s) -> gs://%s/%s/ and %d manifest JSONL(s)",
+                    "[DRY-RUN] Would upload %d .html file(s) (%s) -> gs://%s/%s/, delete %d removed blob(s), "
+                    "and upload %d manifest file(s)",
                     len(html_files),
+                    upload_mode_label,
                     bucket_clean,
-                    spec.gcs_html_pages_prefix,
+                    pages_prefix,
+                    len(deleted_blob_names),
                     len(manifest_targets),
                 )
                 continue
 
+            from google.api_core.exceptions import NotFound
             from google.cloud import storage
 
-            client = storage.Client(project=proj)
+            client = storage_client or storage.Client(project=proj)
             bucket = client.bucket(bucket_clean)
             safe_workers = max(1, min(int(upload_workers), 16))
-            pages_prefix = spec.gcs_html_pages_prefix.strip("/")
 
             def _upload_one(local_html: Path) -> None:
                 bucket.blob(f"{pages_prefix}/{local_html.name}").upload_from_filename(
                     str(local_html), content_type="text/html; charset=utf-8"
                 )
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as pool:
-                list(pool.map(_upload_one, html_files))
+            if html_files:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=safe_workers) as pool:
+                    list(pool.map(_upload_one, html_files))
 
-            for local_manifest, blob_name in manifest_targets:
-                bucket.blob(blob_name).upload_from_filename(
-                    str(local_manifest), content_type="application/jsonl; charset=utf-8"
+            deleted_gcs_count = 0
+            for del_blob in deleted_blob_names:
+                try:
+                    bucket.blob(del_blob).delete()
+                    deleted_gcs_count += 1
+                except NotFound:
+                    pass
+            if deleted_blob_names:
+                logger.info(
+                    "Deleted %d removed HTML blob(s) from gs://%s/%s/ (%d already absent).",
+                    deleted_gcs_count,
+                    bucket_clean,
+                    pages_prefix,
+                    len(deleted_blob_names) - deleted_gcs_count,
                 )
+
+            for local_manifest, blob_name, content_type in manifest_targets:
+                bucket.blob(blob_name).upload_from_filename(str(local_manifest), content_type=content_type)
                 logger.info("Uploaded %s -> gs://%s/%s", local_manifest.name, bucket_clean, blob_name)
-            logger.info("Uploaded %d HTML page(s) -> gs://%s/%s/", len(html_files), bucket_clean, pages_prefix)
+            logger.info(
+                "Uploaded %d HTML page(s) (%s) -> gs://%s/%s/",
+                len(html_files),
+                upload_mode_label,
+                bucket_clean,
+                pages_prefix,
+            )
             continue
 
         if not spec.local_manifest_or_bq_jsonl.is_file():
@@ -234,7 +481,7 @@ def upload_to_gcs(
 
         from google.cloud import storage
 
-        client = storage.Client(project=proj)
+        client = storage_client or storage.Client(project=proj)
         client.bucket(bucket_clean).blob(spec.gcs_manifest_or_bq_blob).upload_from_filename(
             str(spec.local_manifest_or_bq_jsonl), content_type="application/jsonl; charset=utf-8"
         )
@@ -359,7 +606,7 @@ def _get_discovery_client_options(location: str):
 
 def build_unstructured_html_datastore_config(
     display_name: str,
-    chunk_size: int = 500,
+    chunk_size: int = 300,
     include_ancestor_headings: bool = True,
 ):
     """Build Discovery Engine `DataStore` proto for Unstructured HTML (`CONTENT_REQUIRED` + Layout Parser + Auto-Chunker)."""
@@ -374,7 +621,17 @@ def build_unstructured_html_datastore_config(
         document_processing_config=v1.DocumentProcessingConfig(
             default_parsing_config=v1.DocumentProcessingConfig.ParsingConfig(
                 layout_parsing_config=v1.DocumentProcessingConfig.ParsingConfig.LayoutParsingConfig(
-                    exclude_html_classes=["navbox", "navbox-inner", "mw-editsection", "toc", "noprint", "catlinks"],
+                    exclude_html_classes=[
+                        "navbox",
+                        "navbox-inner",
+                        "mw-editsection",
+                        "toc",
+                        "noprint",
+                        "catlinks",
+                        "printfooter",
+                        "mw-empty-elt",
+                        "magnify",
+                    ],
                     exclude_html_elements=["script", "style", "noscript"],
                 )
             ),
@@ -394,7 +651,7 @@ def ensure_datastore(
     datastore_id: str,
     display_name: str,
     is_unstructured_html: bool = False,
-    chunk_size: int = 500,
+    chunk_size: int = 300,
 ) -> str:
     from google.api_core.exceptions import NotFound
     from google.cloud import discoveryengine_v1 as v1
@@ -406,6 +663,12 @@ def ensure_datastore(
     try:
         client.get_data_store(name=datastore_name)
         logger.info("Datastore already exists: %s", datastore_name)
+        if is_unstructured_html:
+            logger.info(
+                "Note: Vertex AI Search documentProcessingConfig (including chunk_size=%d) is immutable "
+                "after datastore creation; changing chunk_size only takes effect on a new datastore ID.",
+                chunk_size,
+            )
         return datastore_name
     except NotFound:
         pass
@@ -429,12 +692,16 @@ def ensure_datastore(
     return result.name
 
 
-def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """Ensure `properties.categories` has `keyPropertyMapping='category'` and `retrievable=True`.
+def patch_schema_key_properties(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Ensure `uri`, `title`, and `categories` have keyPropertyMappings and `retrievable=True` on `default_schema`.
 
-    Discovery Engine makes `keyPropertyMapping` fields `indexable` and `searchable` natively and
-    rejects explicit `indexable`, `searchable`, or `dynamicFacetable` annotations on them (HTTP 400).
-    Adding `retrievable=True` ensures `categories` is also returned in search/retrieval payloads.
+    - `uri`        -> `keyPropertyMapping='uri'`, `retrievable=True` (enables clickable OpenWiki source links in AI Apps)
+    - `title`      -> `keyPropertyMapping='title'`, `retrievable=True`
+    - `categories` -> `items.keyPropertyMapping='category'`, `items.retrievable=True`
+
+    Discovery Engine makes `keyPropertyMapping` fields `indexable` and `searchable` natively and rejects explicit
+    `indexable`, `searchable`, or `dynamicFacetable` annotations on them (HTTP 400). Adding `retrievable=True`
+    ensures these fields are also returned in search/grounding payloads.
     """
     updated = copy.deepcopy(schema_doc) if isinstance(schema_doc, dict) else {}
     if "$schema" not in updated:
@@ -446,6 +713,34 @@ def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, A
         props = {}
         updated["properties"] = props
 
+    def _other_field_has_mapping(target_field: str, mapping_name: str) -> bool:
+        for fname, fdef in props.items():
+            if fname == target_field or not isinstance(fdef, dict):
+                continue
+            if fdef.get("keyPropertyMapping") == mapping_name:
+                return True
+            sub_items = fdef.get("items")
+            if isinstance(sub_items, dict) and sub_items.get("keyPropertyMapping") == mapping_name:
+                return True
+        return False
+
+    # 1. Scalar key properties: `uri` (clickable source citation link) & `title`
+    for field_name, mapping_name in (("uri", "uri"), ("title", "title")):
+        prop_def = props.get(field_name)
+        if not isinstance(prop_def, dict):
+            prop_def = {}
+            props[field_name] = prop_def
+        prop_def["type"] = "string"
+        if not prop_def.get("keyPropertyMapping") and not _other_field_has_mapping(field_name, mapping_name):
+            prop_def["keyPropertyMapping"] = mapping_name
+        if prop_def.get("keyPropertyMapping"):
+            # Key properties are implicitly indexable & searchable; explicit flags cause 400 InvalidArgument.
+            prop_def.pop("indexable", None)
+            prop_def.pop("searchable", None)
+            prop_def.pop("dynamicFacetable", None)
+        prop_def["retrievable"] = True
+
+    # 2. Array key property: `categories`
     cat_prop = props.get("categories")
     if not isinstance(cat_prop, dict):
         cat_prop = {}
@@ -458,15 +753,19 @@ def patch_schema_for_categories(schema_doc: Dict[str, Any]) -> Tuple[Dict[str, A
         cat_prop["items"] = items
 
     items["type"] = "string"
-    if not items.get("keyPropertyMapping"):
+    if not items.get("keyPropertyMapping") and not _other_field_has_mapping("categories", "category"):
         items["keyPropertyMapping"] = "category"
-    # Key properties are implicitly indexable & searchable; explicit flags cause 400 InvalidArgument.
-    items.pop("indexable", None)
-    items.pop("searchable", None)
-    items.pop("dynamicFacetable", None)
+    if items.get("keyPropertyMapping"):
+        items.pop("indexable", None)
+        items.pop("searchable", None)
+        items.pop("dynamicFacetable", None)
     items["retrievable"] = True
 
     return updated, updated != schema_doc
+
+
+# Backward-compatible alias
+patch_schema_for_categories = patch_schema_key_properties
 
 
 def _parse_schema_proto_to_dict(schema_obj: Any) -> Dict[str, Any]:
@@ -495,7 +794,7 @@ def ensure_datastore_schema(
     no_wait: bool = False,
     dry_run: bool = False,
 ) -> bool:
-    """Idempotently ensure `categories` (`keyPropertyMapping='category'`) has `retrievable=True` on `default_schema`."""
+    """Idempotently ensure `uri`, `title`, and `categories` key properties are mapped & retrievable on `default_schema`."""
     dst_proj = validate_gcp_project_id(vertex_project)
     schema_name = (
         f"projects/{dst_proj}/locations/{vertex_location}/collections/default_collection"
@@ -503,8 +802,7 @@ def ensure_datastore_schema(
     )
     if dry_run:
         logger.info(
-            "[DRY-RUN] Ensure Vertex schema `categories` flags "
-            "(keyPropertyMapping='category', retrievable=true) on %s",
+            "[DRY-RUN] Ensure Vertex schema key properties (`uri`, `title`, `categories` with retrievable=true) on %s",
             schema_name,
         )
         return False
@@ -514,10 +812,10 @@ def ensure_datastore_schema(
     schema_client = v1.SchemaServiceClient(client_options=_get_discovery_client_options(vertex_location))
     existing = schema_client.get_schema(name=schema_name)
     current_doc = _parse_schema_proto_to_dict(existing)
-    updated_doc, changed = patch_schema_for_categories(current_doc)
+    updated_doc, changed = patch_schema_key_properties(current_doc)
 
     if not changed:
-        logger.info("Vertex schema already configures `categories` as retrievable: %s", datastore_id)
+        logger.info("Vertex schema already configures `uri`, `title`, and `categories` as retrievable: %s", datastore_id)
         return False
 
     operation = schema_client.update_schema(
@@ -535,8 +833,10 @@ def ensure_datastore_schema(
     if not no_wait:
         operation.result(timeout=timeout_seconds)
         logger.info(
-            "Completed Vertex schema update on %s: categories=%s",
+            "Completed Vertex schema update on %s: uri=%s, title=%s, categories=%s",
             datastore_id,
+            json.dumps(updated_doc["properties"]["uri"]),
+            json.dumps(updated_doc["properties"]["title"]),
             json.dumps(updated_doc["properties"]["categories"]),
         )
     return True
@@ -546,7 +846,7 @@ def update_vertex_schemas(
     vertex_project: str,
     vertex_location: str,
     specs: Sequence[DeployOptionSpec],
-    html_chunk_size: int = 500,
+    html_chunk_size: int = 300,
     timeout_seconds: int = 1800,
     no_wait: bool = False,
     dry_run: bool = False,
@@ -573,6 +873,61 @@ def update_vertex_schemas(
         )
 
 
+def delete_removed_vertex_documents(
+    vertex_project: str,
+    vertex_location: str,
+    datastore_id: str,
+    doc_ids: Sequence[str],
+    doc_client: Any = None,
+    dry_run: bool = False,
+) -> Tuple[int, int]:
+    """Delete removed wiki documents from a Vertex AI Search datastore (idempotent on NotFound)."""
+    clean_ids = [make_rfc1034_id(str(d), fallback=str(d)) for d in doc_ids if str(d or "").strip()]
+    if not clean_ids:
+        return 0, 0
+
+    dst_proj = validate_gcp_project_id(vertex_project)
+    if dry_run:
+        preview = ", ".join(clean_ids[:10]) + (" ..." if len(clean_ids) > 10 else "")
+        logger.info(
+            "[DRY-RUN] Would delete %d removed document(s) from Vertex datastore `%s` (%s/%s): %s",
+            len(clean_ids),
+            datastore_id,
+            dst_proj,
+            vertex_location,
+            preview,
+        )
+        return len(clean_ids), 0
+
+    from google.api_core.exceptions import NotFound
+    from google.cloud import discoveryengine_v1 as v1
+
+    client = doc_client or v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
+    deleted = 0
+    already_missing = 0
+    for doc_id in clean_ids:
+        doc_name = client.document_path(
+            project=dst_proj,
+            location=vertex_location,
+            data_store=datastore_id,
+            branch="0",
+            document=doc_id,
+        )
+        try:
+            client.delete_document(name=doc_name)
+            deleted += 1
+        except NotFound:
+            already_missing += 1
+
+    logger.info(
+        "Deleted %d removed document(s) from Vertex datastore `%s` (%d already absent).",
+        deleted,
+        datastore_id,
+        already_missing,
+    )
+    return deleted, already_missing
+
+
 def import_into_vertex_datastores(
     bq_project: str,
     bucket_name: str,
@@ -583,7 +938,7 @@ def import_into_vertex_datastores(
     use_materialized_table: bool = False,
     reconciliation_mode: str = "auto",
     use_incremental_manifest: bool = False,
-    html_chunk_size: int = 500,
+    html_chunk_size: int = 300,
     import_timeout_seconds: int = 3600,
     no_wait: bool = False,
     ensure_schema: bool = True,
@@ -600,6 +955,9 @@ def import_into_vertex_datastores(
             effective_mode = "incremental" if spec.is_unstructured_html else "full"
 
         if spec.is_unstructured_html:
+            pages_manifest = _load_pages_manifest(spec.local_pages_manifest)
+            deleted_doc_ids = _extract_deleted_doc_ids(pages_manifest) if effective_mode == "incremental" else []
+
             if (
                 use_incremental_manifest
                 and effective_mode == "incremental"
@@ -607,33 +965,45 @@ def import_into_vertex_datastores(
                 and spec.local_incremental_manifest.is_file()
                 and spec.gcs_incremental_manifest_blob
             ):
-                if spec.local_incremental_manifest.stat().st_size == 0:
-                    logger.info(
-                        "0 changed HTML documents in %s; skipping Vertex Layout Parser import for %s.",
-                        spec.local_incremental_manifest.name,
-                        spec.datastore_id,
-                    )
-                    continue
+                has_changes = spec.local_incremental_manifest.stat().st_size > 0
                 manifest_blob = spec.gcs_incremental_manifest_blob
             else:
+                has_changes = True
                 manifest_blob = spec.gcs_manifest_or_bq_blob
+
+            if not has_changes and not deleted_doc_ids:
+                logger.info(
+                    "0 changed HTML documents in %s and 0 deleted pages; skipping Vertex Layout Parser import for %s.",
+                    spec.local_incremental_manifest.name if spec.local_incremental_manifest else "incremental manifest",
+                    spec.datastore_id,
+                )
+                continue
 
             gcs_doc_uri = f"gs://{bucket_clean}/{manifest_blob}"
             if dry_run:
-                logger.info("[DRY-RUN] Vertex Unstructured HTML import for %s:", spec.label)
-                logger.info(
-                    "  Target: projects/%s/locations/%s/collections/default_collection/dataStores/%s "
-                    "(CONTENT_REQUIRED + LayoutParser + chunk_size=%d)",
-                    dst_proj,
-                    vertex_location,
-                    spec.datastore_id,
-                    html_chunk_size,
-                )
-                logger.info(
-                    "  Source: GcsSource(input_uris=[%r], data_schema='document'), mode=%s",
-                    gcs_doc_uri,
-                    effective_mode.upper(),
-                )
+                if deleted_doc_ids:
+                    delete_removed_vertex_documents(
+                        vertex_project=dst_proj,
+                        vertex_location=vertex_location,
+                        datastore_id=spec.datastore_id,
+                        doc_ids=deleted_doc_ids,
+                        dry_run=True,
+                    )
+                if has_changes:
+                    logger.info("[DRY-RUN] Vertex Unstructured HTML import for %s:", spec.label)
+                    logger.info(
+                        "  Target: projects/%s/locations/%s/collections/default_collection/dataStores/%s "
+                        "(CONTENT_REQUIRED + LayoutParser + chunk_size=%d)",
+                        dst_proj,
+                        vertex_location,
+                        spec.datastore_id,
+                        html_chunk_size,
+                    )
+                    logger.info(
+                        "  Source: GcsSource(input_uris=[%r], data_schema='document'), mode=%s",
+                        gcs_doc_uri,
+                        effective_mode.upper(),
+                    )
                 continue
 
             from google.cloud import discoveryengine_v1 as v1
@@ -653,6 +1023,23 @@ def import_into_vertex_datastores(
                     datastore_id=spec.datastore_id,
                 )
             doc_client = v1.DocumentServiceClient(client_options=_get_discovery_client_options(vertex_location))
+            if deleted_doc_ids:
+                delete_removed_vertex_documents(
+                    vertex_project=dst_proj,
+                    vertex_location=vertex_location,
+                    datastore_id=spec.datastore_id,
+                    doc_ids=deleted_doc_ids,
+                    doc_client=doc_client,
+                    dry_run=False,
+                )
+            if not has_changes:
+                logger.info(
+                    "0 changed HTML documents; skipped Vertex Layout Parser import after deleting %d removed document(s) for %s.",
+                    len(deleted_doc_ids),
+                    spec.datastore_id,
+                )
+                continue
+
             branch_parent = doc_client.branch_path(
                 project=dst_proj, location=vertex_location, data_store=spec.datastore_id, branch="0"
             )
@@ -753,7 +1140,7 @@ def add_common_cloud_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--html-chunked-datastore-id", default=DEFAULT_HTML_CHUNKED_DATASTORE_ID)
     parser.add_argument("--reconciliation-mode", choices=["auto", "incremental", "full"], default="auto")
     parser.add_argument("--use-incremental-manifest", action="store_true")
-    parser.add_argument("--html-chunk-size", type=int, default=500)
+    parser.add_argument("--html-chunk-size", type=int, default=300)
     parser.add_argument("--import-timeout", type=int, default=3600, help="Seconds to wait per Vertex import (default: 3600).")
     parser.add_argument("--no-wait", action="store_true", help="Submit Vertex imports without blocking until completion.")
 
@@ -777,7 +1164,7 @@ def run_cloud_deployment(
     materialize_export_table: bool = False,
     reconciliation_mode: str = "auto",
     use_incremental_manifest: bool = False,
-    html_chunk_size: int = 500,
+    html_chunk_size: int = 300,
     import_timeout_seconds: int = 3600,
     no_wait: bool = False,
     dry_run: bool = False,
@@ -791,7 +1178,13 @@ def run_cloud_deployment(
     selected = [s for s in all_specs if s.key in set(options)]
 
     if "upload-gcs" in steps:
-        upload_to_gcs(source_project=source_project, bucket_name=gcs_bucket, specs=selected, dry_run=dry_run)
+        upload_to_gcs(
+            source_project=source_project,
+            bucket_name=gcs_bucket,
+            specs=selected,
+            use_incremental_manifest=use_incremental_manifest,
+            dry_run=dry_run,
+        )
 
     if "setup-bq" in steps:
         setup_bigquery_authorized_views(
